@@ -16,10 +16,9 @@ log() { echo "$(date '+%F %T') $*" >&2; }
 
 # Значения по умолчанию; всё, что в config не проходит проверку, остаётся по умолчанию.
 load_config() {
-  ENABLED=1 THRESHOLD=80 REARM=75 REPEAT=1800 INTERVAL=60 TOPIC=mac-heat-36c70ed9663e
+  ENABLED=1 THRESHOLD=80 REARM=75 REPEAT=1800 INTERVAL=60 TOPIC=
   local k v
-  [[ -r $CONF ]] || return 0
-  while IFS='=' read -r k v || [[ -n $k ]]; do
+  [[ -r $CONF ]] && while IFS='=' read -r k v || [[ -n $k ]]; do
     v=${v%$'\r'}
     case $k in
       ENABLED)   [[ $v == [01] ]] && ENABLED=$v ;;
@@ -30,11 +29,13 @@ load_config() {
       TOPIC)     [[ $v =~ ^[A-Za-z0-9_-]{1,64}$ ]] && TOPIC=$v ;;
     esac
   done < "$CONF"
+  # канала по умолчанию нет: без него не шлём ничего и пишем в журнал один раз (снова — если канал снова пропадёт)
+  if [[ -z $TOPIC ]]; then (( no_topic++ )) || log "канал ntfy не задан (TOPIC в $CONF) — уведомления не отправляются"; else no_topic=0; fi
   # остывание всегда ниже порога (проверяется после чтения всего файла: порядок строк не важен)
   [[ $REARM =~ ^[0-9]+$ ]] && (( REARM >= 20 && REARM < THRESHOLD )) || REARM=$(( THRESHOLD > 80 ? 75 : THRESHOLD - 5 ))
 }
 
-send() { curl -fsS -m 15 -H "Title: $1" -H "Tags: $2" -d "$3" "https://ntfy.sh/$TOPIC" >/dev/null; }
+send() { [[ -n $TOPIC ]] || return 1; curl -fsS -m 15 -H "Title: $1" -H "Tags: $2" -d "$3" "https://ntfy.sh/$TOPIC" >/dev/null; }
 
 # Состояние живёт в переменных цикла; файл читается один раз при старте и пишется как снимок,
 # поэтому сбой записи state не приводит к повторным отправкам.

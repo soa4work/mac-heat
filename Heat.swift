@@ -21,7 +21,7 @@ struct Config: Equatable {
     var rearm = 75
     var repeatSec = 1800
     var interval = 60
-    var topic = "mac-heat-36c70ed9663e"
+    var topic = ""                    // пусто → канал не задан, служба не шлёт уведомлений
     var sensor = "cpu"                 // cpu | gpu | soc | max — только для строки меню
 
     static let thresholdRange = 30...110   // те же пределы, что в check.sh
@@ -431,7 +431,7 @@ struct SettingsView: View {
 
     let k: CGFloat = 0.78   // масштаб окна ≈ 80 % от эскиза (просьба владельца): с плашкой сбоя влезает в 1440×900
     var dirty: Bool { draft != m.saved }
-    var canSave: Bool { (dirty || !typed.isEmpty) && Config.validTopic(draft.topic) }   // набранное число без ↩︎ тоже изменение
+    var canSave: Bool { (dirty || !typed.isEmpty) && (draft.topic.isEmpty || Config.validTopic(draft.topic)) }   // набранное число без ↩︎ тоже изменение
 
     var body: some View {
         // Высота — естественная высота содержимого (при k = 0.78 до 858 pt с заголовком, влезает в 1440×900).
@@ -505,7 +505,9 @@ struct SettingsView: View {
                 Pill(title: sending ? "Отправляю…" : "▶︎ Отправить тест", height: 40 * k, size: 15 * k, pad: 18 * k) { sendTest() }
                     .disabled(sending || !Config.validTopic(draft.topic))
             } extra: {
-                if !Config.validTopic(draft.topic) {
+                if draft.topic.isEmpty {
+                    Text("Канал не задан — уведомления не отправляются").font(.ui(13 * k)).foregroundStyle(Color.red).padding(.top, 8 * k)
+                } else if !Config.validTopic(draft.topic) {
                     Text("Тема: латинские буквы, цифры, «-» и «_», до 64 знаков").font(.ui(13 * k)).foregroundStyle(Color.red).padding(.top, 8 * k)
                 } else if let note {
                     Text(note.text).font(.ui(13 * k)).foregroundStyle(note.ok ? Color.green : Color.red).padding(.top, 8 * k)
@@ -561,6 +563,7 @@ struct SettingsView: View {
         guard let t else { return "нет данных" }
         let c = m.saved
         if !c.enabled { return "проверки идут, но уведомлений не будет" }
+        if c.topic.isEmpty { return "канал ntfy не задан — уведомлений не будет" }
         if t < thr { return "до порога \(thr - t)°" }
         var s = "выше порога на \(t - thr)°"
         let next = m.state.last + c.repeatSec
@@ -844,7 +847,7 @@ enum Main {
     let now = Date()
     m.now = now
     let real = Sensors().read()
-    var cfg = Config.load()
+    var cfg = Config.load(); cfg.topic = "mac-heat-0123456789abcdef"   // выдуманный канал: настоящий не попадает на скриншоты
     func hist(_ v: [Int]) -> [(at: Date, t: Int)] { v.enumerated().map { (now.addingTimeInterval(Double($0.offset - v.count + 1) * 40), $0.element) } }
     let lastAlert = Int(now.timeIntervalSince1970) - 12 * 60
     func setNormal() {

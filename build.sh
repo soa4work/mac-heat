@@ -21,8 +21,8 @@ mkdir -p "$svc"
 cp service/check.sh "$svc/check.sh.tmp" && mv "$svc/check.sh.tmp" "$svc/check.sh"
 cp build/cputemp "$svc/cputemp.tmp" && mv "$svc/cputemp.tmp" "$svc/cputemp"
 cp service/cputemp.swift "$svc/"
-# config создаётся один раз (дальше его пишет приложение)
-[[ -f "$svc/config" ]] || printf 'ENABLED=1\nTHRESHOLD=80\nREARM=75\nREPEAT=1800\nINTERVAL=60\nTOPIC=mac-heat-36c70ed9663e\nMENUBAR_SENSOR=cpu\n' > "$svc/config"
+# config создаётся один раз (дальше его пишет приложение); канал — случайный, свой у каждой установки
+[[ -f "$svc/config" ]] || printf 'ENABLED=1\nTHRESHOLD=80\nREARM=75\nREPEAT=1800\nINTERVAL=60\nTOPIC=mac-heat-%s\nMENUBAR_SENSOR=cpu\n' "$(openssl rand -hex 8)" > "$svc/config"
 cat > ~/Library/LaunchAgents/$slabel.plist <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -36,17 +36,19 @@ n=$(( $(cat "$TT/left") - 1 )); echo $n > "$TT/left"; (( n > 0 )) || kill -TERM 
 X
 chmod +x "$T/bin/"* "$T/svc/cputemp"; cp "$T/bin/sleep" "$T/sleep.orig"
 export TT=$T
+FAKE_TOPIC=mac-heat-test0000000000
 
 fails=0
 # run <temps через пробел> [config-строки...] — свежий прогон с нуля
 run() {
   local temps=$1; shift
   rm -f "$T/sent" "$T/sleeps" "$T/svc/state" "$T/svc/config" "$T/curl_fail" "$T/curl_term" "$T/jump"; : > "$T/sent"
-  [[ -n $PRE ]] && eval "$PRE"   # подготовка состояния перед прогоном
   echo 1000000100 > "$T/clock"   # поддельное «сейчас» (эпоха)
   tr ' ' '\n' <<< "$temps" > "$T/temps"
   wc -l < "$T/temps" | tr -d ' ' > "$T/left"
+  [[ -n $NOTOPIC ]] || echo "TOPIC=$FAKE_TOPIC" > "$T/svc/config"   # выдуманный канал; в коде канала по умолчанию нет
   for l in "$@"; do echo "$l" >> "$T/svc/config"; done
+  [[ -n $PRE ]] && eval "$PRE"   # подготовка состояния перед прогоном
   { PATH="$T/bin:$PATH" bash "$T/svc/check.sh" 2>"$T/log"; } 2>/dev/null   # цикл останавливает поддельный sleep
 }
 sent() { wc -l < "$T/sent" | tr -d ' '; }
@@ -55,7 +57,7 @@ rep() { local n=$2 s=""; for ((i=0;i<n;i++)); do s+="$1 "; done; echo "${s% }"; 
 
 run "70 79 79" ; expect "79 < порога 80 — тишина" "$(sent)" 0
 run "70 80" ; expect "80 = порог — уведомление" "$(sent)" 1
-grep -q "ntfy.sh/mac-heat-36c70ed9663e Процессор: 80 °C (порог 80 °C)" "$T/sent"; expect "канал и текст по умолчанию" $? 0
+grep -q "ntfy.sh/$FAKE_TOPIC Процессор: 80 °C (порог 80 °C)" "$T/sent"; expect "канал и текст по умолчанию" $? 0
 # горячо 31 мин подряд (интервал 60): в начале и через 30 мин — 2 шт.
 run "$(rep 90 32)" ; expect "повтор каждые 30 мин (2 за 31 мин)" "$(sent)" 2
 expect "второе ровно через 1800 с" "$(cut -d' ' -f1 "$T/sent" | tr '\n' ' ')" "1000000100 1000001900 "
@@ -81,7 +83,10 @@ expect "интервал 2 с: sleep 2" "$(sort -u "$T/sleeps")" 2
 # мусор в config — значения по умолчанию
 run "79 80" "THRESHOLD=abc" "REARM=99" "INTERVAL=1" "REPEAT=-5" "TOPIC=bad topic;rm -rf" "ENABLED=yes" "JUNK" "=" ""
 expect "мусор: интервал 60" "$(sort -u "$T/sleeps")" 60
-expect "мусор: порог 80, канал по умолчанию" "$(cut -d' ' -f2 "$T/sent")" "https://ntfy.sh/mac-heat-36c70ed9663e"
+expect "мусор: порог 80, мусорный TOPIC не затёр канал" "$(cut -d' ' -f2 "$T/sent")" "https://ntfy.sh/$FAKE_TOPIC"
+# канала нет (пусто или мусор): ничего не шлёт ни о нагреве, ни о сбое, в журнале одна строка
+NOTOPIC=1 run "$(rep 95 40)"; expect "без канала — тишина" "$(sent) $(grep -c 'канал ntfy не задан' "$T/log")" "0 1"
+NOTOPIC=1 run "$(rep FAIL 20)" "TOPIC=bad topic;rm -rf"; expect "мусорный канал — тишина" "$(sent) $(grep -c 'канал ntfy не задан' "$T/log")" "0 1"
 run "95" "INTERVAL=3601" ; expect "INTERVAL=3601 → 60" "$(cat "$T/sleeps")" 60
 run "95" "INTERVAL=3600" ; expect "INTERVAL=3600 принят" "$(cat "$T/sleeps")" 3600
 # REARM не меньше порога → по умолчанию (75); порог 70 → остывание 65
@@ -91,10 +96,10 @@ run "72 66 72 72 72 72 72 72" "THRESHOLD=70" "REARM=72"; expect "порог 70, 
 run "84 85" $'THRESHOLD=85\r' "TOPIC=my-topic_1" "INTERVAL=5"; expect "свой порог/канал/интервал" "$(cut -d' ' -f2 "$T/sent") $(sort -u "$T/sleeps")" "https://ntfy.sh/my-topic_1 5"
 # config перечитывается на каждой итерации
 rm -f "$T/sent" "$T/sleeps" "$T/svc/state"; : > "$T/sent"; echo 1000000100 > "$T/clock"; printf '90\n90\n90\n' > "$T/temps"; echo 3 > "$T/left"
-echo "ENABLED=0" > "$T/svc/config"
+printf 'ENABLED=0\nTOPIC=%s\n' "$FAKE_TOPIC" > "$T/svc/config"
 cat > "$T/bin/sleep" <<'X'
 #!/bin/bash
-echo $(( $(cat "$TT/clock") + $1 )) > "$TT/clock"; echo "$1" >> "$TT/sleeps"; echo "ENABLED=1" > "$TT/svc/config"
+echo $(( $(cat "$TT/clock") + $1 )) > "$TT/clock"; echo "$1" >> "$TT/sleeps"; printf 'ENABLED=1\nTOPIC=mac-heat-test0000000000\n' > "$TT/svc/config"
 n=$(( $(cat "$TT/left") - 1 )); echo $n > "$TT/left"; (( n > 0 )) || kill -TERM $PPID
 X
 { PATH="$T/bin:$PATH" bash "$T/svc/check.sh" 2>/dev/null; } 2>/dev/null
