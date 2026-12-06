@@ -119,6 +119,7 @@ struct Readings: Equatable {
     }
 }
 
+@_silgen_name("smcTemperatures") private func smcTemperatures(_ values: UnsafeMutablePointer<Int32>)
 final class Sensors {
     private let client = hidCreate(kCFAllocatorDefault)   // ponytail: живёт до выхода из приложения, не отпускаем
     private var services: [(name: String, ref: AnyObject)] = []
@@ -140,6 +141,13 @@ final class Sensors {
     func read() -> Readings {
         var r = read(services)
         if r.cpu == nil { refresh(); r = read(services) }   // список датчиков мог смениться (например, после сна)
+        if r.cpu == nil || r.gpu == nil {
+            var values = [Int32](repeating: 0, count: 3)
+            smcTemperatures(&values)
+            if r.p == nil && values[0] > 0 { r.p = Int(values[0]) }
+            if r.e == nil && values[1] > 0 { r.e = Int(values[1]) }
+            if r.gpu == nil && values[2] > 0 { r.gpu = Int(values[2]) }
+        }
         if battery != 0, let t = IORegistryEntryCreateCFProperty(battery, "Temperature" as CFString, kCFAllocatorDefault, 0)?
             .takeRetainedValue() as? Int, t > 0 { r.bat = t / 100 }
         return r
@@ -171,7 +179,9 @@ final class Model: ObservableObject {
     @Published var lastLogLine = ""
     @Published var now = Date()
     var onUpdate: () -> Void = {}
-    private lazy var sensors = Sensors()
+    private let sensorQueue = DispatchQueue(label: "heat.sensors", qos: .utility)
+    private var sampling = false
+    private let sensors = Sensors()
     private var timer: Timer?
     var frozen = false   // для снимков: без таймера и чтения файлов
 
@@ -186,9 +196,20 @@ final class Model: ObservableObject {
     func tick(restartTimer: Bool = false) {
         guard !frozen else { return }
         now = Date()
-        readings = sensors.read()
-        if let t = readings.cpu { history.append((now, t)) }
-        history.removeAll { now.timeIntervalSince($0.at) > 600 }
+        if !sampling {
+            sampling = true
+            sensorQueue.async { [self] in
+                let sample = sensors.read()
+                DispatchQueue.main.async { [self] in
+                    sampling = false
+                    readings = sample
+                    let at = Date()
+                    if let t = sample.cpu { history.append((at, t)) }
+                    history.removeAll { at.timeIntervalSince($0.at) > 600 }
+                    onUpdate()
+                }
+            }
+        }
         let c = Config.load(); if c != saved { saved = c }
         let s = ServiceState.load(); if s != state { state = s }
         lastLogLine = state.failSince > 0 ? Self.lastLogLine() : ""
@@ -504,6 +525,11 @@ struct SettingsView: View {
                 .background(Color.chip, in: RoundedRectangle(cornerRadius: 12 * k, style: .continuous))
                 Pill(title: sending ? "Отправляю…" : "▶︎ Отправить тест", height: 40 * k, size: 15 * k, pad: 18 * k) { sendTest() }
                     .disabled(sending || !Config.validTopic(draft.topic))
+                Pill(title: "Скопировать", height: 40 * k, size: 15 * k, pad: 14 * k) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(draft.topic, forType: .string)
+                }
+                .disabled(!Config.validTopic(draft.topic))
             } extra: {
                 if draft.topic.isEmpty {
                     Text("Канал не задан — уведомления не отправляются").font(.ui(13 * k)).foregroundStyle(Color.red).padding(.top, 8 * k)
@@ -742,7 +768,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let p = KeyPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
             p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true; p.level = .popUpMenu
             p.isReleasedWhenClosed = false; p.delegate = self
-            p.contentView = NSHostingView(rootView: PanelView(m: m) { [weak self] in self?.panel?.close(); self?.openSettings() })
+            p.contentView = NSHostingView(rootView: PanelView(m: m) { [weak self] in self?.panel?.orderOut(nil); DispatchQueue.main.async { self?.openSettings() } })
             panel = p
         }
         guard let p = panel, let hv = p.contentView else { return }
@@ -758,21 +784,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ n: Notification) {
-        if (n.object as? NSWindow) === panel { panel?.close(); panelClosedAt = Date() }
+        if (n.object as? NSWindow) === panel { panel?.orderOut(nil); panelClosedAt = Date() }
     }
 
     func openSettings() {
         m.tick()   // при интервале до часа не ждём следующего тика
         settings?.close()
-        let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
+        let size = NSSize(width: 560 * 0.78, height: min(850, (NSScreen.main?.visibleFrame.height ?? 875) - 48))
+        let w = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
         w.title = "Нагрев Mac"
         w.titlebarAppearsTransparent = true
         w.backgroundColor = NSColor(Color.bg)
         w.isReleasedWhenClosed = false
-        let host = NSHostingController(rootView: SettingsRoot(m: m, draft: m.saved) { [weak w] in w?.close() })
-        host.sizingOptions = [.preferredContentSize]
+        let host = NSHostingController(rootView: ScrollView { SettingsRoot(m: m, draft: m.saved) { [weak w] in w?.close() } }.background(Color.bg))
+        host.sizingOptions = []
         w.contentViewController = host
-        w.setContentSize(host.view.fittingSize)   // размер до center(), иначе окно уезжает за край экрана
+        w.setContentSize(size)
         w.center()
         settings = w
         NSApp.activate(ignoringOtherApps: true)
@@ -829,6 +856,18 @@ enum Main {
             exit(1)
         }
         let app = NSApplication.shared
+        if args.contains(LaunchAgent.flag) {
+            do {
+                try TemperatureAgent.install()
+            } catch {
+                MainActor.assumeIsolated {
+                    let alert = NSAlert()
+                    alert.messageText = "Не удалось настроить уведомления"
+                    alert.informativeText = error.localizedDescription
+                    alert.runModal()
+                }
+            }
+        }
         let d = MainActor.assumeIsolated { AppDelegate() }
         app.delegate = d
         app.setActivationPolicy(.accessory)
@@ -943,6 +982,23 @@ enum Main {
     check(!LaunchAgent.isInstalledLocation("/private/var/folders/x/T/AppTranslocation/ABC/d/Нагрев Mac.app")
           && !LaunchAgent.isInstalledLocation("\(home)/Downloads/Нагрев Mac.app")
           && !LaunchAgent.isInstalledLocation("\(home)/Applications/sub/Нагрев Mac.app"), "чужие копии не переписывают агент")
+    let serviceDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: serviceDir) }
+    do {
+        let installed = try TemperatureAgent.prepare(in: serviceDir)
+        check(installed, "служба скопирована")
+        let configURL = serviceDir.appendingPathComponent("config")
+        let config = try String(contentsOf: configURL, encoding: .utf8)
+        let topic = Config.parse(config).topic
+        check(topic.hasPrefix("mac-heat-") && Config.validTopic(topic), "создан канал ntfy")
+        check(FileManager.default.isExecutableFile(atPath: serviceDir.appendingPathComponent("cputemp").path), "датчик исполняемый")
+        try Data("TOPIC=custom-topic\n".utf8).write(to: configURL)
+        let updated = try TemperatureAgent.prepare(in: serviceDir)
+        let preserved = try String(contentsOf: configURL, encoding: .utf8)
+        check(!updated && Config.parse(preserved).topic == "custom-topic", "повторный запуск сохраняет канал")
+    } catch {
+        check(false, "подготовка службы: \(error)")
+    }
     print("selftest ok")
 }
 

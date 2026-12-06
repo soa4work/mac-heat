@@ -64,3 +64,59 @@ enum LaunchAgent {
         return GUILock.held()
     }
 }
+
+enum TemperatureAgent {
+    static func prepare(in directory: URL) throws -> Bool {
+        let files = FileManager.default
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        let configURL = directory.appendingPathComponent("config")
+        if !files.fileExists(atPath: configURL.path) {
+            var config = Config()
+            config.topic = "mac-heat-" + UUID().uuidString.lowercased()
+            try Data(config.text.utf8).write(to: configURL, options: .atomic)
+        }
+
+        let script = Bundle.main.resourceURL!.appendingPathComponent("check.sh")
+        let sensor = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/cputemp")
+        var changed = false
+        for source in [script, sensor] {
+            let destination = directory.appendingPathComponent(source.lastPathComponent)
+            let data = try Data(contentsOf: source)
+            if (try? Data(contentsOf: destination)) != data {
+                try data.write(to: destination, options: .atomic)
+                changed = true
+            }
+        }
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.appendingPathComponent("cputemp").path)
+        return changed
+    }
+
+    static func install() throws {
+        let changed = try prepare(in: Paths.dir)
+        let label = Paths.serviceLabel
+        let domain = LaunchAgent.domain
+        let service = "\(domain)/\(label)"
+        let plistURL = LaunchAgent.plistURL.deletingLastPathComponent().appendingPathComponent("\(label).plist")
+        let plist: [String: Any] = [
+            "Label": label,
+            "ProgramArguments": ["/bin/bash", Paths.dir.appendingPathComponent("check.sh").path],
+            "RunAtLoad": true,
+            "KeepAlive": true,
+            "StandardErrorPath": Paths.log.path,
+        ]
+        try FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: plistURL, options: .atomic)
+        let code: Int32
+        if launchctl("print", service) != 0 {
+            code = launchctl("bootstrap", domain, plistURL.path)
+        } else if changed {
+            code = launchctl("kickstart", "-k", service)
+        } else {
+            return
+        }
+        guard code == 0 else {
+            throw NSError(domain: "heat", code: Int(code), userInfo: [NSLocalizedDescriptionKey:
+                "Не удалось запустить службу уведомлений (launchctl: \(code))."])
+        }
+    }
+}

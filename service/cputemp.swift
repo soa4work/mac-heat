@@ -1,6 +1,7 @@
 // Prints the hottest CPU core sensor (pACC/eACC) on Apple Silicon, in °C.
 import Foundation
 import IOKit
+@_silgen_name("smcTemperatures") private func smcTemperatures(_ values: UnsafeMutablePointer<Int32>)
 typealias Client = OpaquePointer
 @_silgen_name("IOHIDEventSystemClientCreate") func create(_ a: CFAllocator?) -> Client
 @_silgen_name("IOHIDEventSystemClientSetMatching") func setMatch(_ c: Client, _ m: CFDictionary)
@@ -19,6 +20,11 @@ for s in (services(c) as? [AnyObject]) ?? [] {
         let e = event(sp, 15, 0, 0) else { continue }
   let t = fval(e, 15 << 16)
   if t > 0 && t < 150 { maxT = max(maxT, t) }
+}
+if maxT <= 0 {
+  var values = [Int32](repeating: 0, count: 3)
+  smcTemperatures(&values)
+  maxT = Double(max(values[0], values[1]))
 }
 guard maxT > 0 else { exit(1) }
 print(Int(maxT))
