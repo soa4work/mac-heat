@@ -1,0 +1,417 @@
+diff --git a/Fire.swift b/Fire.swift
+new file mode 100644
+index 0000000..4063f36
+--- /dev/null
++++ b/Fire.swift
+@@ -0,0 +1,180 @@
++// Огонь для вступления: фрагментный шейдер Metal (турбулентный шум → языки пламени → цвет по температуре).
++// Компилятора metal без Xcode нет, поэтому шейдер собирается из исходника при запуске (makeLibrary(source:)).
++import MetalKit
++import SwiftUI
++
++/// Раскладка совпадает со struct P в шейдере (float2 — по 8 байт, дальше float).
++struct FireParams {
++    var size = SIMD2<Float>(1, 1)      // заполняет рендерер: размер в пикселях
++    var center = SIMD2<Float>(0.5, 0.5) // доля от размера, y вниз
++    var time: Float = 0                 // реальные секунды: пламя движется в живом темпе
++    var band: Float = 0                 // полоса огня: 0…1
++    var height: Float = 0               // высота языков пламени, доли min(ширина, высота)
++    var width: Float = 1                // ширина полосы (σ гауссианы), те же доли
++    var core: Float = 0                 // раскалённое ядро в центре
++    var burstR: Float = 0               // радиус огненной ударной волны
++    var burstA: Float = 0               // её сила
++    var halo: Float = 0                 // языки пламени по краю иконки
++    var alpha: Float = 1
++}
++
++private let fireSource = """
++#include <metal_stdlib>
++using namespace metal;
++struct P { float2 size; float2 center; float time, band, height, width, core, burstR, burstA, halo, alpha; };
++struct V { float4 pos [[position]]; };
++
++vertex V vtx(uint id [[vertex_id]]) {
++    float2 p = float2((id << 1) & 2, id & 2);
++    V v; v.pos = float4(p * 2 - 1, 0, 1); return v;
++}
++static float hash(float2 p) { p = fract(p * float2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
++static float vnoise(float2 p) {
++    float2 i = floor(p), f = fract(p), u = f * f * (3 - 2 * f);
++    return mix(mix(hash(i), hash(i + float2(1, 0)), u.x), mix(hash(i + float2(0, 1)), hash(i + float2(1, 1)), u.x), u.y);
++}
++static float fbm(float2 p) {
++    float s = 0, a = 0.5;
++    for (int i = 0; i < 5; i++) { s += a * vnoise(p); p = p * 2.03 + float2(17.1, 9.2); a *= 0.5; }
++    return s;
++}
++// Температура → цвет: тёмно-красный → оранжевый → жёлтый → почти белый.
++static float3 heatColor(float h) {
++    float3 c = float3(0);
++    c = mix(c, float3(0.45, 0.04, 0.0), smoothstep(0.0, 0.25, h));
++    c = mix(c, float3(1.0, 0.30, 0.0), smoothstep(0.2, 0.5, h));
++    c = mix(c, float3(1.0, 0.60, 0.12), smoothstep(0.45, 0.75, h));
++    c = mix(c, float3(1.0, 0.88, 0.55), smoothstep(0.7, 1.0, h));
++    c = mix(c, float3(1.0, 0.98, 0.92), smoothstep(1.0, 1.5, h));
++    return c;
++}
++fragment float4 fire(V in [[stage_in]], constant P& p [[buffer(0)]]) {
++    float unit = min(p.size.x, p.size.y);
++    float2 q = (in.pos.xy - p.center * p.size) / unit;
++    float t = p.time, up = -q.y;
++    // Турбулентность: шум, искажённый другим шумом, бежит вверх — так пламя рвётся на языки.
++    float2 w = float2(fbm(float2(q.x * 2.5, up * 2.5 - t * 1.1)), fbm(float2(q.x * 2.5 + 5.2, up * 2.5 - t * 1.3 + 1.7)));
++    float n = fbm(float2(q.x * 5.0, up * 4.0 - t * 3.0) + 1.8 * w);
++    float heat = 0;
++
++    // Языки пламени: высота каждого языка сильно гуляет по шуму, мелкая деталь — второй шум повыше частотой.
++    float hx = exp(-pow(q.x / max(p.width, 1e-3), 2.0));
++    float tongue = fbm(float2(q.x * 7.0, up * 1.5 - t * 1.6) + w);
++    float detail = fbm(float2(q.x * 11.0, up * 7.0 - t * 4.5) + 2.0 * w);
++    float h = p.height * hx * (0.25 + 1.6 * tongue * tongue);
++    float body = up >= 0 ? 1.0 - up / max(h, 1e-4) : 1.0 + up / (0.018 + 0.03 * hx);
++    float fl = clamp(body, 0.0, 1.0);
++    heat += fl * fl * hx * p.band * (0.45 + 1.3 * detail);
++
++    float d = length(q * float2(0.7, 1.0));
++    heat += p.core * (exp(-d * d / 0.0012) * 1.2 + exp(-d * d / 0.012) * 0.35) * (0.8 + 0.4 * n);
++
++    if (p.burstA > 0) {
++        float dr = length(q * float2(0.85, 1.1)), ang = atan2(q.y, q.x);
++        float rn = fbm(float2(ang * 3.0, dr * 6.0 - t * 2.0) + w);
++        // Фронт волны рвётся шумом на отдельные языки; позади него — догорающий жар.
++        float ring = exp(-pow((dr - p.burstR - 0.04 * (rn - 0.5)) / (0.012 + 0.03 * p.burstR), 2.0));
++        float inner = smoothstep(p.burstR, 0.0, dr) * 0.25;
++        heat += p.burstA * (ring * (0.1 + 2.2 * rn * rn) + inner * rn * n);
++    }
++    if (p.halo > 0) {
++        float dr = length(q);
++        float hn = fbm(float2(atan2(q.y, q.x) * 2.5, dr * 5.0) + float2(0, -t * 1.5));
++        float rim = exp(-pow((dr - 0.1) / 0.045, 2.0)) * (0.2 + 1.2 * hn * hn);
++        // над иконкой пламя поднимается языками
++        float crown = exp(-pow(q.x / 0.1, 2.0)) * clamp(1.0 - (up - 0.07) / max(0.16 * (0.3 + 1.4 * tongue), 1e-4), 0.0, 1.0) * smoothstep(-0.02, 0.12, up);
++        heat += p.halo * (rim * 0.9 * mix(0.5, 1.0, smoothstep(-0.12, 0.06, up)) + crown * crown * (0.4 + detail));
++    }
++    heat *= p.alpha;
++    float a = clamp(heat * 1.6, 0.0, 1.0);
++    return float4(heatColor(heat) * a, a);   // premultiplied
++}
++"""
++
++final class FireRenderer {
++    static let shared = FireRenderer()
++    let device: MTLDevice
++    private let queue: MTLCommandQueue
++    private let pipeline: MTLRenderPipelineState
++
++    init?() {
++        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return nil }
++        do {
++            let lib = try device.makeLibrary(source: fireSource, options: nil)
++            let d = MTLRenderPipelineDescriptor()
++            d.vertexFunction = lib.makeFunction(name: "vtx")
++            d.fragmentFunction = lib.makeFunction(name: "fire")
++            d.colorAttachments[0].pixelFormat = .bgra8Unorm
++            pipeline = try device.makeRenderPipelineState(descriptor: d)
++        } catch {
++            FileHandle.standardError.write(Data("fire shader: \(error)\n".utf8))
++            return nil
++        }
++        self.device = device; self.queue = queue
++    }
++
++    func encode(_ params: FireParams, into texture: MTLTexture, buffer: MTLCommandBuffer) {
++        var p = params
++        p.size = SIMD2(Float(texture.width), Float(texture.height))
++        let pass = MTLRenderPassDescriptor()
++        pass.colorAttachments[0].texture = texture
++        pass.colorAttachments[0].loadAction = .clear
++        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
++        pass.colorAttachments[0].storeAction = .store
++        guard let enc = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
++        enc.setRenderPipelineState(pipeline)
++        enc.setFragmentBytes(&p, length: MemoryLayout<FireParams>.stride, index: 0)
++        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
++        enc.endEncoding()
++    }
++
++    func draw(_ params: FireParams, in view: MTKView) {
++        // Свой буфер на каждый кадр: currentDrawable у MTKView живёт до его собственного draw(), а мы рисуем сами.
++        guard let drawable = (view.layer as? CAMetalLayer)?.nextDrawable(), let buffer = queue.makeCommandBuffer() else { return }
++        encode(params, into: drawable.texture, buffer: buffer)
++        buffer.present(drawable)
++        buffer.commit()
++    }
++
++    /// Кадр в картинку — для --intro-frames (ImageRenderer не видит MTKView).
++    func image(_ params: FireParams, width: Int, height: Int) -> CGImage? {
++        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
++        d.usage = [.renderTarget, .shaderRead]
++        d.storageMode = .shared
++        guard let tex = device.makeTexture(descriptor: d), let buffer = queue.makeCommandBuffer() else { return nil }
++        encode(params, into: tex, buffer: buffer)
++        buffer.commit(); buffer.waitUntilCompleted()
++        var bytes = [UInt8](repeating: 0, count: width * height * 4)
++        tex.getBytes(&bytes, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
++        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
++        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
++                       space: CGColorSpaceCreateDeviceRGB(),
++                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
++                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
++    }
++}
++
++/// Слой огня в SwiftUI: рисует кадр при каждом обновлении сцены (TimelineView), своего таймера нет.
++struct FireLayer: NSViewRepresentable {
++    let params: FireParams
++
++    func makeNSView(context: Context) -> MTKView {
++        let v = MTKView(frame: .zero, device: FireRenderer.shared?.device)
++        v.colorPixelFormat = .bgra8Unorm
++        v.isPaused = true
++        v.enableSetNeedsDisplay = false
++        v.autoResizeDrawable = false
++        v.framebufferOnly = true
++        v.layer?.isOpaque = false
++        return v
++    }
++
++    func updateNSView(_ v: MTKView, context: Context) {
++        guard let r = FireRenderer.shared, v.bounds.width > 0 else { return }
++        // ponytail: огонь мягкий, половинного разрешения хватает; полное — если на глаз станет мыльно
++        let scale = (v.window?.backingScaleFactor ?? 2) * 0.5
++        let size = CGSize(width: v.bounds.width * scale, height: v.bounds.height * scale)
++        if v.drawableSize != size { v.drawableSize = size }
++        r.draw(params, in: v)
++    }
++}
+diff --git a/Intro.swift b/Intro.swift
+index 16e98a2..c48c199 100644
+--- a/Intro.swift
++++ b/Intro.swift
+@@ -1,5 +1,6 @@
+-// Вступление Heat Pulse (приём Arc): рабочий стол затемняется, поверх — нить и тепловые волны, которые стягиваются
+-// к центру; на 4,4 с удар — вспышка, кольца, иконка и название; затем из точки импульса вырастает окно Welcome.
++// Вступление Heat Pulse (приём Arc): рабочий стол затемняется, поверх тлеет полоса огня; пламя растёт, сыплет искрами
++// и стягивается в столб; на 4,4 с удар — огненная волна, разлёт искр, иконка в пламени и название; затем из точки
++// импульса вырастает окно Welcome. Огонь — шейдер Metal (Fire.swift).
+ // Время — секунды от показа окна; кадр зависит только от time, поэтому его можно отрендерить для любого t (--intro-frames).
+ // Тайминг совпадает со звуком sound/intro.wav: тихий удар 0 с, нарастание, провал 4,3 с, главный удар 4,4 с, затухание к 6,9 с.
+ // Сцена описана на «сюжетной» шкале 6 с (удар на 3,2); нарастание 0,3–3,1 растянуто в реальном времени в 1/0,7 раза —
+@@ -48,6 +49,7 @@ struct IntroView: View {
+     let time: Double            // реальные секунды от начала
+     let reduced: Bool
+     @ObservedObject var m: Model
++    var offscreen = false       // для --intro-frames: огонь картинкой, а не MTKView
+ 
+     var body: some View {
+         let time = Intro.story(time, reduced)
+@@ -64,7 +66,7 @@ struct IntroView: View {
+             ZStack {
+                 Color.black.opacity(dim)
+                 if !reduced, time < swap {
+-                    ThermalField(time: time, center: point, icon: L.icon).opacity(1 - ramp(time, swap - 0.7, swap))
++                    FireField(t: time, real: self.time, center: point, size: s, fade: 1 - ramp(time, swap - 0.7, swap), offscreen: offscreen)
+                 }
+                 ZStack {
+                     RadialGradient(colors: [orange.opacity(0.45), ember.opacity(0.15), .clear], center: .center,
+@@ -114,100 +116,92 @@ struct IntroView: View {
+     }
+ }
+ 
+-private struct ThermalField: View {
+-    let time: Double, center: CGPoint, icon: CGFloat
++/// Огонь и искры. Огибающие — на сюжетной шкале (t), движение пламени — в реальном времени (real).
++private struct FireField: View {
++    let t: Double, real: Double, center: CGPoint, size: CGSize, fade: Double, offscreen: Bool
+ 
+     var body: some View {
+-        Canvas { ctx, size in
+-            ctx.blendMode = .plusLighter
+-            let c = Intro.climax
+-            let unit = min(size.width, size.height)
+-            let span = size.width * 1.04
+-            let birth = ramp(time, 0, 0.65)
+-            let charge = ramp(time, c - 0.5, c - 0.05)                         // перед ударом волны стягиваются, ядро разгорается
+-            let peak = ramp(time, c - 0.05, c + 0.05) * (1 - ramp(time, c + 0.1, c + 0.7))
+-            let burst = ramp(time, c, c + 0.15) * (1 - ramp(time, c + 0.3, c + 1.2))
+-            let shape = ramp(time, 0.5, 1.8) * (0.5 + 0.5 * ramp(time, 0.8, 2.8)) * (1 - 0.85 * charge + 0.7 * burst)
+-            let alpha = ramp(time, 0.5, 1.4) * (1 - 0.6 * ramp(time, c + 0.5, c + 1.3)) * (1 - ramp(time, c + 1.3, c + 2.1))
+-            let left = CGPoint(x: center.x - span / 2, y: center.y), right = CGPoint(x: center.x + span / 2, y: center.y)
+-
+-            // Нить: тонкая линия разгорается из центра, к волнам гаснет, в ударе вспыхивает.
+-            let filament = birth * (1 - 0.75 * ramp(time, 0.9, 1.6)) + 0.4 * charge + 0.6 * peak
+-            if filament > 0.01, time < c + 1 {
+-                let half = span / 2 * (0.12 + 0.88 * birth)
+-                var line = Path(); line.move(to: CGPoint(x: center.x - half, y: center.y)); line.addLine(to: CGPoint(x: center.x + half, y: center.y))
+-                let ink = GraphicsContext.Shading.linearGradient(Gradient(colors: [.clear, ember, whiteHot, ember, .clear]),
+-                    startPoint: CGPoint(x: center.x - half, y: center.y), endPoint: CGPoint(x: center.x + half, y: center.y))
+-                var l = ctx; l.opacity = min(1, filament) * (1 - ramp(time, c + 0.2, c + 1))
+-                l.stroke(line, with: ink, lineWidth: 1.2)
+-                l.drawLayer { b in b.addFilter(.blur(radius: 3)); b.stroke(line, with: ink, lineWidth: 3) }
+-            }
+-
+-            // Волны: четыре ленты, каждая — пучок из 16 близких нитей (шёлк), пересекаются у центра и уходят за края экрана.
+-            if alpha > 0.01 {
+-                let travel = min(time, c) + log1p(max(0, time - c) * 2) / 2     // после удара замедляются, без остановки
+-                var cores: [(Path, GraphicsContext.Shading)] = []
+-                for band in 0..<4 {
+-                    let n = Double(band)
+-                    let tint = band >= 2 ? ember : orange
+-                    let ink = GraphicsContext.Shading.linearGradient(Gradient(stops: [
+-                        .init(color: .clear, location: 0), .init(color: tint, location: 0.1), .init(color: hot, location: 0.35),
+-                        .init(color: whiteHot, location: 0.5), .init(color: hot, location: 0.65), .init(color: tint, location: 0.9),
+-                        .init(color: .clear, location: 1)]), startPoint: left, endPoint: right)
+-                    let amp = unit * (0.14 + 0.022 * n) * shape * (1 + 0.3 * peak)
+-                    for strand in 0..<16 {
+-                        let k = Double(strand)
+-                        var p = Path()
+-                        for j in 0...140 {
+-                            let x = Double(j) / 70 - 1
+-                            let env = sin(min(1, abs(x) * 1.25) * .pi / 2) * (1 - 0.25 * abs(x)) + 0.06
+-                            let ph = x * (3.0 + 0.45 * n) - travel * (1.2 + 0.2 * n) + n * 1.7 + k * 0.07
+-                            let y = center.y + amp * (1 - 0.04 * k) * env * (sin(ph) + 0.22 * sin(1.9 * ph + n))
+-                            let pt = CGPoint(x: center.x + x * span / 2, y: y)
+-                            if j == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
+-                        }
+-                        if strand == 0 { cores.append((p, ink)) }
+-                        var l = ctx; l.opacity = alpha * (strand == 0 ? 0.95 : 0.2) * (band >= 2 ? 0.6 : 1)
+-                        l.stroke(p, with: ink, lineWidth: strand == 0 ? 1.5 + peak : 0.7)
+-                    }
+-                }
+-                var halo = ctx; halo.opacity = alpha * (0.75 + 0.25 * peak)
+-                halo.drawLayer { h in
+-                    h.addFilter(.blur(radius: unit * 0.016))
+-                    for (p, ink) in cores { h.stroke(p, with: ink, lineWidth: 8) }
++        let p = Self.params(t: t, real: real, center: center, size: size, fade: fade)
++        ZStack {
++            if offscreen {
++                if let img = FireRenderer.shared?.image(p, width: Int(size.width), height: Int(size.height)) {
++                    Image(decorative: img, scale: 1).resizable()
+                 }
++            } else {
++                FireLayer(params: p)
+             }
++            Sparks(t: t, center: center, size: size).opacity(fade)
++        }
++    }
+ 
+-            // Кольца удара (3,2 с) и вторая, мягкая волна вокруг иконки.
+-            func ring(_ start: Double, life: Double, from r0: CGFloat, to r1: CGFloat, power: Double) {
+-                let age = (time - start) / life
+-                guard age > 0, age < 1 else { return }
+-                let r = r0 + (r1 - r0) * (1 - pow(1 - age, 2.2))
+-                let strength = ramp(age, 0, 0.06) * pow(1 - age, 2) * power
+-                let e = Path(ellipseIn: CGRect(x: center.x - r * 1.15, y: center.y - r * 0.85, width: r * 2.3, height: r * 1.7))
+-                ctx.drawLayer { b in b.addFilter(.blur(radius: 6)); b.stroke(e, with: .color(orange.opacity(0.5 * strength)), lineWidth: 7) }
+-                ctx.stroke(e, with: .color(hot.opacity(min(1, 1.3 * strength))), lineWidth: 1.2)
+-            }
+-            for i in 0..<5 { ring(c + Double(i) * 0.1, life: 1.5, from: unit * 0.04, to: unit * 0.58, power: 1.2) }
+-            for i in 0..<2 { ring(c + 0.35 + Double(i) * 0.18, life: 1.2, from: icon * 0.55, to: icon * 2, power: 0.5) }
++    /// Ширина полосы огня: из точки расходится в стороны, перед ударом стягивается в столб.
++    static func width(_ t: Double) -> Double {
++        (0.12 + 0.88 * ramp(t, 0.3, 1.8)) * (1 - 0.82 * ramp(t, Intro.climax - 0.6, Intro.climax - 0.05))
++    }
+ 
+-            // Ядро: горячая точка; перед ударом разгорается, в ударе — короткий пик, затем уходит под иконку.
+-            let light = birth * (1 - ramp(time, c + 0.05, c + 0.5))
+-            if light > 0.01 {
+-                let r = unit * (0.03 + 0.02 * birth + 0.04 * charge + 0.16 * peak)
+-                var g = ctx
+-                g.translateBy(x: center.x, y: center.y)
+-                g.scaleBy(x: 1.8 - 0.6 * peak, y: 0.6 + 0.35 * peak)
+-                g.opacity = light
+-                let grad = Gradient(stops: [
+-                    .init(color: whiteHot, location: 0), .init(color: whiteHot.opacity(0.85), location: 0.04 + 0.03 * peak),
+-                    .init(color: hot.opacity(0.9), location: 0.12), .init(color: orange.opacity(0.55), location: 0.3),
+-                    .init(color: ember.opacity(0.12), location: 0.6), .init(color: .clear, location: 1)])
+-                g.fill(Path(ellipseIn: CGRect(x: -r, y: -r, width: 2 * r, height: 2 * r)),
+-                       with: .radialGradient(grad, center: .zero, startRadius: 0, endRadius: r))
++    static func params(t: Double, real: Double, center: CGPoint, size: CGSize, fade: Double) -> FireParams {
++        let c = Intro.climax
++        let charge = ramp(t, c - 0.6, c - 0.05)                                 // стягивание и накал перед ударом
++        let peak = ramp(t, c - 0.05, c + 0.05) * (1 - ramp(t, c + 0.1, c + 0.6))
++        var p = FireParams()
++        p.center = SIMD2(Float(center.x / size.width), Float(center.y / size.height))
++        p.time = Float(real)
++        p.band = Float(ramp(t, 0, 0.7) * (1 - ramp(t, c + 0.02, c + 0.5)))
++        p.height = Float((0.01 + 0.26 * pow(ramp(t, 0.5, 2.9), 1.2)) * (1 + 0.7 * charge))   // от тлеющей полосы до столба
++        p.width = Float(width(t))
++        p.core = Float((0.35 * ramp(t, 0, 0.7) + 0.9 * charge + 2.2 * peak) * (1 - ramp(t, c + 0.05, c + 0.5)))
++        let age = (t - c) / 1.5                                                 // огненная ударная волна
++        if age > 0, age < 1 {
++            p.burstR = Float(0.95 * (1 - pow(1 - age, 2.4)))
++            p.burstA = Float(ramp(age, 0, 0.05) * pow(1 - age, 1.6) * 1.3)
++        }
++        p.halo = Float(ramp(t, c + 0.1, c + 0.5) * (1 - ramp(t, c + 1.2, c + 2.3)))   // пламя по краю иконки
++        p.alpha = Float(fade)
++        return p
++    }
++}
++
++/// Искры: угли поднимаются от огня (тем чаще, чем ближе удар) и разлетаются при ударе. Без состояния — всё из t.
++private struct Sparks: View {
++    let t: Double, center: CGPoint, size: CGSize
++
++    var body: some View {
++        Canvas { ctx, _ in
++            ctx.blendMode = .plusLighter
++            let unit = min(size.width, size.height), c = Intro.climax
++            func r(_ i: Int, _ k: Int) -> Double { let x = sin(Double(i) * 12.9898 + Double(k) * 78.233) * 43758.5453; return x - floor(x) }
++            func dot(_ x: Double, _ y: Double, _ rad: Double, _ color: Color, _ a: Double) {
++                ctx.fill(Path(ellipseIn: CGRect(x: x - rad * 3, y: y - rad * 3, width: rad * 6, height: rad * 6)),
++                         with: .radialGradient(Gradient(colors: [color.opacity(0.35 * a), .clear]), center: CGPoint(x: x, y: y), startRadius: 0, endRadius: rad * 3))
++                ctx.fill(Path(ellipseIn: CGRect(x: x - rad, y: y - rad, width: rad * 2, height: rad * 2)), with: .color(color.opacity(a)))
++            }
++            for i in 0..<240 {
++                let born = 0.5 + r(i, 0) * (c + 1.6), life = 1.0 + 1.6 * r(i, 1)
++                let age = (t - born) / life
++                guard age > 0, age < 1, r(i, 2) < 0.12 + 0.88 * ramp(born, 0.5, 2.8) * (1 - ramp(born, c + 0.4, c + 1.6)) else { continue }
++                let g = (r(i, 3) + r(i, 4) + r(i, 5) - 1.5) * 1.4                 // ≈ нормальное распределение
++                let x = center.x + g * FireField.width(born) * unit + sin(age * 6 + r(i, 7) * 6.28) * 0.015 * unit * age
++                let y = center.y - (0.006 + (0.06 + 0.16 * r(i, 6)) * age * life) * unit
++                let heat = 1 - age
++                dot(x, y, 0.9 + 1.8 * r(i, 8) * heat, heat > 0.6 ? whiteHot : heat > 0.3 ? hot : orange,
++                    heat * (0.6 + 0.4 * sin(t * 40 + Double(i))))
++            }
++            for i in 0..<110 {
++                let age = (t - c - r(i, 10) * 0.1) / (0.8 + 1.4 * r(i, 11))
++                guard age > 0, age < 1 else { continue }
++                let ang = r(i, 12) * 2 * .pi, speed = (0.12 + 0.45 * pow(r(i, 13), 1.5)) * unit
++                func pos(_ a: Double) -> CGPoint {
++                    let d = speed * (1 - pow(1 - a, 2.5))                            // вылетают быстро и тормозят, потом падают по дуге
++                    return CGPoint(x: center.x + cos(ang) * d * 1.15 + sin(a * 9 + Double(i)) * 0.006 * unit,
++                                   y: center.y + sin(ang) * d * 0.8 + 0.12 * unit * a * a)
++                }
++                let now = pos(age), tail = pos(max(0, age - 0.015)), heat = 1 - age
++                var line = Path(); line.move(to: tail); line.addLine(to: now)
++                let flick = 0.55 + 0.45 * sin(t * 35 + Double(i) * 1.7)
++                ctx.stroke(line, with: .color((heat > 0.55 ? whiteHot : heat > 0.25 ? hot : orange).opacity(heat * flick)), lineWidth: 0.8 + 1.2 * heat)
++                dot(now.x, now.y, 0.7 + 1.0 * heat, hot, 0.7 * heat * flick)
+             }
+         }
+-        .drawingGroup()
+     }
+ }
+ 
+@@ -300,7 +294,7 @@ final class IntroWindow: NSWindow {
+     for (name, t, reduced) in frames {
+         let view = ZStack {
+             LinearGradient(colors: [Color(white: 0.55), Color(white: 0.75)], startPoint: .top, endPoint: .bottom)
+-            IntroView(time: t, reduced: reduced, m: Model.shared)
++            IntroView(time: t, reduced: reduced, m: Model.shared, offscreen: true)
+         }.frame(width: 1440, height: 900)
+         let r = ImageRenderer(content: view)
+         r.scale = 1
+diff --git a/build.sh b/build.sh
+index c33b4b0..4ef5a5e 100755
+--- a/build.sh
++++ b/build.sh
+@@ -6,7 +6,7 @@ cd "${0:A:h}"
+ app="build/Heat Pulse.app"
+ rm -rf build && mkdir -p "$app/Contents/MacOS"
+ clang -O2 -target arm64-apple-macos14 -c service/smc.c -o build/smc.o
+-swiftc -O -parse-as-library -target arm64-apple-macos14 Heat.swift Launch.swift Intro.swift build/smc.o -o "$app/Contents/MacOS/Heat"
++swiftc -O -parse-as-library -target arm64-apple-macos14 Heat.swift Launch.swift Intro.swift Fire.swift build/smc.o -o "$app/Contents/MacOS/Heat"
+ cp Info.plist "$app/Contents/"
+ mkdir -p "$app/Contents/Resources" && cp icon/AppIcon.icns "$app/Contents/Resources/"   # из icon/Icon.swift --icns
+ cp service/check.sh sound/intro.wav "$app/Contents/Resources/"   # источники intro.wav — sound/SOURCES.md
