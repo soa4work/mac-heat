@@ -1,4 +1,4 @@
-// Иконка «Нагрев Mac» в стиле иконки Будильника (та же форма, оранжевый акцент).
+// Иконка «Heat Pulse» в стиле иконки Будильника (та же форма, оранжевый акцент).
 // По умолчанию вариант а: белый термометр на оранжевом.
 //   эскизы:        swiftc -parse-as-library icon/Icon.swift -o /tmp/heaticon && /tmp/heaticon <папка>
 //   AppIcon.icns:  /tmp/heaticon --icns icon/AppIcon.icns [a|b|c]

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Служба «Нагрев Mac»: постоянный цикл под LaunchAgent (KeepAlive + RunAtLoad).
+# Служба «Heat Pulse»: постоянный цикл под LaunchAgent (KeepAlive + RunAtLoad).
 # Каждая итерация: перечитать config → проверить процессор → sleep INTERVAL.
 # Уведомление в ntfy, когда процессор ≥ THRESHOLD. Повторно — если остыл ниже REARM и снова нагрелся
 # (но не раньше MIN_GAP после прошлого), или если всё ещё горячо и прошло REPEAT (0 = не напоминать).
@@ -9,7 +9,7 @@ FAIL_SECS=600        # сбой датчиков: столько секунд п
 RETRY_GAP=60         # после неудачной отправки (таймаут, 5xx) — повтор не чаще раза в минуту при любом INTERVAL
 CPUTEMP_TIMEOUT=${CPUTEMP_TIMEOUT:-10}   # зависший cputemp не должен останавливать цикл
 DIR="$(cd "$(dirname "$0")" && pwd)"
-CONF="$DIR/config"   # строки КЛЮЧ=значение, пишет приложение «Нагрев Mac»
+CONF="$DIR/config"   # строки КЛЮЧ=значение, пишет приложение «Heat Pulse»
 STATE="$DIR/state"   # "<last_alert> <armed 0|1> <fail_since|0> <fail_sent 0|1> <last_alert_temp> <last_try>"
 
 log() { echo "$(date '+%F %T') $*" >&2; }

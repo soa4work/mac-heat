@@ -5,8 +5,8 @@
 	<key>CFBundleIconFile</key><string>AppIcon</string>
 	<key>CFBundleExecutable</key><string>Heat</string>
 	<key>CFBundleIdentifier</key><string>local.sabyrzhan.heat</string>
-	<key>CFBundleName</key><string>Нагрев Mac</string>
-	<key>CFBundleDisplayName</key><string>Нагрев Mac</string>
+	<key>CFBundleName</key><string>Heat Pulse</string>
+	<key>CFBundleDisplayName</key><string>Heat Pulse</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleShortVersionString</key><string>1.2</string>
 	<key>CFBundleVersion</key><string>3</string>

@@ -1,4 +1,4 @@
-// «Нагрев Mac»: значок температуры в строке меню, панель датчиков и окно настроек службы mac-temp-alert.
+// Heat Pulse: значок температуры в строке меню, панель датчиков и окно настроек службы mac-temp-alert.
 // Уведомления шлёт служба (check.sh под launchd), приложение только показывает и пишет config.
 import SwiftUI
 import IOKit
@@ -696,7 +696,7 @@ struct SettingsView: View {
 func ntfyTest(topic: String, done: @escaping @MainActor (String?) -> Void) {
     var req = URLRequest(url: URL(string: "https://ntfy.sh/\(topic)")!, timeoutInterval: 15)
     req.httpMethod = "POST"
-    req.setValue("=?UTF-8?B?\(Data("Нагрев Mac: тест".utf8).base64EncodedString())?=", forHTTPHeaderField: "Title")   // RFC 2047, ntfy понимает
+    req.setValue("=?UTF-8?B?\(Data("Heat Pulse: тест".utf8).base64EncodedString())?=", forHTTPHeaderField: "Title")   // RFC 2047, ntfy понимает
     req.setValue("white_check_mark", forHTTPHeaderField: "Tags")
     req.httpBody = Data("Тестовое уведомление. Если вы его видите, уведомления о нагреве дойдут.".utf8)
     URLSession.shared.dataTask(with: req) { _, resp, err in
@@ -718,6 +718,11 @@ struct SettingsRoot: View {
 
 final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
 
+extension View {
+    /// Размер, который view займёт в окне (как fittingSize у NSHostingView панели).
+    @MainActor var hostingFittingSize: NSSize { NSHostingView(rootView: self).fittingSize }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let m = Model.shared
@@ -732,6 +737,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.button?.action = #selector(toggle)
         m.onUpdate = { [weak self] in self?.updateTitle() }
         m.start()
+        // Вступление — один раз, при первом запуске под launchd (то есть после установки или первого открытия).
+        // Heat --intro показывает его всегда (выход — «Выйти» в панели или Ctrl+C).
+        if CommandLine.arguments.contains("--intro") {
+            playIntro()
+        } else if CommandLine.arguments.contains(LaunchAgent.flag), !UserDefaults.standard.bool(forKey: Intro.shownKey) {
+            UserDefaults.standard.set(true, forKey: Intro.shownKey)   // до показа: падение во время вступления не зациклит его
+            playIntro()
+        }
         // Отладка: Heat --debug-open <сек> — открыть панель и окно настроек, повторно открыть окно, выйти через <сек>
         if let i = CommandLine.arguments.firstIndex(of: "--debug-open") {
             let secs = Double(CommandLine.arguments.dropFirst(i + 1).first ?? "") ?? 60
@@ -741,6 +754,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in MainActor.assumeIsolated { Model.shared.tick() } }   // как при INTERVAL=1–2 с
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { print("settings frame:", self.settings?.frame ?? .zero, "screen:", NSScreen.main?.visibleFrame ?? .zero) }
             DispatchQueue.main.asyncAfter(deadline: .now() + secs) { print("debug-open ok: \(Int(secs)) с без падения"); exit(0) }
+        }
+    }
+
+    var intro: IntroWindow?
+    var introSound: NSSound?   // сильная ссылка, иначе NSSound освободится посреди воспроизведения
+
+    func playIntro(done: @escaping () -> Void = {}) {
+        guard let screen = item.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first else { return done() }
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let w = IntroWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        w.level = .screenSaver
+        w.isOpaque = false; w.backgroundColor = .clear; w.hasShadow = false   // рабочий стол виден сквозь затемнение
+        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        w.isReleasedWhenClosed = false
+        let clock = IntroClock()
+        w.contentView = NSHostingView(rootView: IntroScene(clock: clock, reduced: reduced, m: m))
+        // После вступления под Welcome остаётся неподвижное затемнение: сцена на паузе, без перерисовки 60 к/с.
+        let freeze = { clock.finished = true }
+        // Подмена: настоящее окно Welcome встаёт ровно на место копии из сцены; вступление уходит под него и остаётся фоном.
+        var swapped = false
+        let swap = { [weak self, weak w] in
+            guard !swapped, let self, let w else { return }
+            swapped = true
+            w.level = .normal
+            w.ignoresMouseEvents = true
+            let size = WelcomeView().hostingFittingSize
+            let cy = Intro.layout(screen.frame.size).cy
+            self.showWelcome(at: NSRect(x: screen.frame.midX - size.width / 2, y: screen.frame.maxY - cy - size.height / 2,
+                                        width: size.width, height: size.height))
+        }
+        // Звук (sound/intro.wav) идёт по тем же секундам, что и сцена; при пропуске — быстро гаснет.
+        let sound = reduced ? nil : NSSound(named: "intro")
+        introSound = sound
+        w.onSkip = { [weak self, weak w] in
+            if let s = sound, s.isPlaying {
+                Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { t in
+                    s.volume -= 0.1
+                    if s.volume <= 0 { s.stop(); t.invalidate(); MainActor.assumeIsolated { self?.introSound = nil } }
+                }
+            }
+            swap()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { freeze() }   // копия уходит, когда настоящее окно уже на экране
+        }
+        intro = w
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+        sound?.volume = 0.8
+        sound?.play()
+        DispatchQueue.main.asyncAfter(deadline: .now() + Intro.swapAt(reduced)) { swap() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Intro.end(reduced)) { freeze() }
+        introDone = done
+    }
+
+    var welcome: NSWindow?
+    var introDone: () -> Void = {}
+
+    func showWelcome(at frame: NSRect) {
+        let p = KeyPanel(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false   // тень рисует сама карточка
+        p.level = .floating
+        p.animationBehavior = .none   // без системной анимации появления: окно встаёт поверх копии мгновенно
+        p.isReleasedWhenClosed = false
+        p.contentView = NSHostingView(rootView: WelcomeView(
+            onSetup: { [weak self] in self?.closeWelcome { self?.openSettings() } },
+            onStart: { [weak self] in self?.closeWelcome { self?.showPanel() } }))   // показать, где теперь живёт приложение
+        welcome = p
+        NSApp.activate(ignoringOtherApps: true)
+        p.makeKeyAndOrderFront(nil)
+    }
+
+    /// Welcome и затемнение гаснут вместе, затем — следующий шаг.
+    func closeWelcome(then next: @escaping () -> Void) {
+        let windows = [welcome, intro].compactMap { $0 }
+        welcome = nil; intro = nil
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.35
+            for w in windows { w.animator().alphaValue = 0 }
+        } completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                windows.forEach { $0.close() }
+                self?.introSound = nil
+                next(); self?.introDone()
+            }
         }
     }
 
@@ -762,7 +858,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         showPanel()
     }
 
-    func showPanel() {
+    /// frame — куда поставить панель (после вступления — в центр экрана); по умолчанию под значком в строке меню.
+    func showPanel(at frame: NSRect? = nil) {
         guard let button = item.button, let bw = button.window else { return }
         if panel == nil {
             let p = KeyPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
@@ -777,7 +874,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let item = bw.convertToScreen(button.convert(button.bounds, to: nil))
         let screen = (bw.screen ?? NSScreen.main)!.visibleFrame
         let x = min(max(item.minX - 12, screen.minX + 6), screen.maxX - size.width - 6)
-        p.setFrame(NSRect(x: x, y: item.minY - 6 - size.height, width: size.width, height: size.height), display: true)
+        p.setFrame(frame ?? NSRect(x: x, y: item.minY - 6 - size.height, width: size.width, height: size.height), display: true)
         NSApp.activate(ignoringOtherApps: true)
         p.makeKeyAndOrderFront(nil)
         p.invalidateShadow()
@@ -792,7 +889,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settings?.close()
         let size = NSSize(width: 560 * 0.78, height: min(850, (NSScreen.main?.visibleFrame.height ?? 875) - 48))
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
-        w.title = "Нагрев Mac"
+        w.title = "Heat Pulse"
         w.titlebarAppearsTransparent = true
         w.backgroundColor = NSColor(Color.bg)
         w.isReleasedWhenClosed = false
@@ -835,7 +932,8 @@ enum Main {
             RunLoop.main.run()
         }
         if args.first == "--install-agent" { LaunchAgent.install(reload: true); exit(0) }
-        if args.contains("--debug-open") {
+        if let i = args.firstIndex(of: "--intro-frames"), i + 1 < args.count { MainActor.assumeIsolated { introFrames(to: args[i + 1]) }; exit(0) }
+        if args.contains("--debug-open") || args.contains("--intro") {
             // AppKit ловит исключения из run loop сам (_crashOnException), поэтому печатаем каждое брошенное
             objc_setExceptionPreprocessor { obj in
                 if let e = obj as? NSException {
@@ -978,10 +1076,10 @@ enum Main {
     print("память после 3000 чтений: +\(grew / 1024) КБ")
     check(grew < 2 << 20, "утечка при чтении датчиков: +\(grew) байт")
     let home = FileManager.default.homeDirectoryForCurrentUser.path
-    check(LaunchAgent.isInstalledLocation("\(home)/Applications/Нагрев Mac.app") && LaunchAgent.isInstalledLocation("/Applications/Нагрев Mac.app"), "установленные пути")
-    check(!LaunchAgent.isInstalledLocation("/private/var/folders/x/T/AppTranslocation/ABC/d/Нагрев Mac.app")
-          && !LaunchAgent.isInstalledLocation("\(home)/Downloads/Нагрев Mac.app")
-          && !LaunchAgent.isInstalledLocation("\(home)/Applications/sub/Нагрев Mac.app"), "чужие копии не переписывают агент")
+    check(LaunchAgent.isInstalledLocation("\(home)/Applications/Heat Pulse.app") && LaunchAgent.isInstalledLocation("/Applications/Heat Pulse.app"), "установленные пути")
+    check(!LaunchAgent.isInstalledLocation("/private/var/folders/x/T/AppTranslocation/ABC/d/Heat Pulse.app")
+          && !LaunchAgent.isInstalledLocation("\(home)/Downloads/Heat Pulse.app")
+          && !LaunchAgent.isInstalledLocation("\(home)/Applications/sub/Heat Pulse.app"), "чужие копии не переписывают агент")
     let serviceDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: serviceDir) }
     do {

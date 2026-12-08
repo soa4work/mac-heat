@@ -46,7 +46,7 @@ enum LaunchAgent {
             if args?.first != Bundle.main.executablePath { install(reload: true) }
             else if !isLoaded { install(reload: false) }
         } else if args == nil {
-            FileHandle.standardError.write(Data("Переместите «Нагрев Mac» в ~/Applications или /Applications и откройте оттуда.\n".utf8))
+            FileHandle.standardError.write(Data("Переместите «Heat Pulse» в ~/Applications или /Applications и откройте оттуда.\n".utf8))
         }
         launchctl("kickstart", "\(domain)/\(label)")
     }
