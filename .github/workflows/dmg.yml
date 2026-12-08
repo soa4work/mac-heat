@@ -1,0 +1,29 @@
+# Сборка, тесты, Heat Pulse.dmg — в релиз «latest» (постоянная ссылка) и в артефакты запуска.
+# Пока только вручную (Actions → dmg → Run workflow или gh workflow run dmg). Автосборка при пуше в main:
+#   on: { push: { branches: [main] }, workflow_dispatch: }
+name: dmg
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: { group: dmg, cancel-in-progress: true }
+jobs:
+  dmg:
+    runs-on: macos-15            # Apple Silicon, Swift 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Сборка, тесты и образ
+        run: ./build.sh dmg      # CI=true: selftest не требует датчиков
+      - run: mv "build/Heat Pulse.dmg" build/Heat-Pulse.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Heat-Pulse
+          path: build/Heat-Pulse.dmg
+      - name: Релиз latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git tag -f latest && git push -f origin latest
+          gh release view latest >/dev/null 2>&1 || gh release create latest --title "Heat Pulse — последняя сборка" \
+            --notes "Собирается автоматически при каждом пуше в main. Установка: открыть Heat-Pulse.dmg и перетащить Heat Pulse в «Программы»."
+          gh release upload latest build/Heat-Pulse.dmg --clobber

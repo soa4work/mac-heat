@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Собирает «Heat Pulse».app; с аргументом install — ставит приложение в ~/Applications и службу
+# Собирает «Heat Pulse».app; с аргументом dmg — ещё и build/Heat Pulse.dmg; с аргументом install — ставит приложение в ~/Applications и службу
 # в ~/Library/Application Support/mac-temp-alert, обе под launchd (не дочерние процессы этой shell).
 set -e
 cd "${0:A:h}"
@@ -14,6 +14,7 @@ swiftc -O -target arm64-apple-macos14 service/cputemp.swift build/smc.o -o "$app
 codesign --force --sign - "$app"
 bash service/test-check.sh
 "$app/Contents/MacOS/Heat" --selftest
+[[ $1 == dmg ]] && { zsh dmg/make.sh "$app"; exit 0; }   # образ для друзей: перетащить в «Программы»
 [[ $1 == install ]] || exit 0
 
 # --- приложение ---

@@ -120,6 +120,31 @@ struct Readings: Equatable {
 }
 
 @_silgen_name("smcTemperatures") private func smcTemperatures(_ values: UnsafeMutablePointer<Int32>)
+/// Чип и число ядер — из системы (sysctl), а не из кода: у другого Mac может быть M3 Pro или M4.
+enum Hardware {
+    static func sysctl(_ name: String) -> String? {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: size)
+        guard sysctlbyname(name, &buf, &size, nil, 0) == 0 else { return nil }
+        return String(cString: buf)
+    }
+    static func count(_ name: String) -> Int? {
+        var v: Int32 = 0, size = MemoryLayout<Int32>.size
+        return sysctlbyname(name, &v, &size, nil, 0) == 0 && v > 0 ? Int(v) : nil
+    }
+    /// «Чип M1 Pro»
+    static let chip = sysctl("machdep.cpu.brand_string").map { "Чип " + $0.replacingOccurrences(of: "Apple ", with: "") } ?? "Чип"
+    static let pCores = cores(count("hw.perflevel0.physicalcpu")), eCores = cores(count("hw.perflevel1.physicalcpu"))
+
+    /// 4 ядра, 6 ядер, 1 ядро; nil → пусто.
+    static func cores(_ n: Int?) -> String {
+        guard let n else { return "" }
+        let word = n % 10 == 1 && n % 100 != 11 ? "ядро" : (2...4).contains(n % 10) && !(12...14).contains(n % 100) ? "ядра" : "ядер"
+        return "\(n) \(word)"
+    }
+}
+
 final class Sensors {
     private let client = hidCreate(kCFAllocatorDefault)   // ponytail: живёт до выхода из приложения, не отпускаем
     private var services: [(name: String, ref: AnyObject)] = []
@@ -387,8 +412,8 @@ struct PanelView: View {
                 Spark(points: m.history, now: m.now, threshold: thr, hot: hot)
             }
             .padding(EdgeInsets(top: 16, leading: 18, bottom: 12, trailing: 18))
-            group("Процессор", [("Производительные ядра", r.p, "4 ядра", thr), ("Энергоэффективные ядра", r.e, "4 ядра", thr)])
-            group("Чип M1", [("Видеоядро", r.gpu, "", thr), ("Кристалл SoC", r.soc, "", thr)])
+            group("Процессор", [("Производительные ядра", r.p, Hardware.pCores, thr), ("Энергоэффективные ядра", r.e, Hardware.eCores, thr)])
+            group(Hardware.chip, [("Видеоядро", r.gpu, "", thr), ("Кристалл SoC", r.soc, "", thr)])
             group("Прочее", [("SSD", r.ssd, "", 70), ("Батарея", r.bat, "", 45)])
             VStack(spacing: 10) {
                 HStack {
@@ -537,6 +562,9 @@ struct SettingsView: View {
                     Text("Тема: латинские буквы, цифры, «-» и «_», до 64 знаков").font(.ui(13 * k)).foregroundStyle(Color.red).padding(.top, 8 * k)
                 } else if let note {
                     Text(note.text).font(.ui(13 * k)).foregroundStyle(note.ok ? Color.green : Color.red).padding(.top, 8 * k)
+                } else {
+                    Text("Чтобы уведомления приходили на телефон: установите приложение ntfy (App Store или Google Play), нажмите «+» и впишите эту тему. Проверить — «Отправить тест».")
+                        .font(.ui(13 * k)).foregroundStyle(Color.sec).lineSpacing(2 * k).fixedSize(horizontal: false, vertical: true).padding(.top, 8 * k)
                 }
             }
             section("В строке меню", "какую температуру показывать", last: true, dim: false) {
@@ -575,9 +603,21 @@ struct SettingsView: View {
                 Button("Отмена") { draft = m.saved; close() }.buttonStyle(BigButton(height: 52 * k, font: .ui(20 * k))).keyboardShortcut(.cancelAction)
                 Button("Сохранить") { save() }.buttonStyle(BigButton(primary: true, height: 52 * k, font: .ui(20 * k))).opacity(canSave ? 1 : 0.45).disabled(!canSave)
             }
+            Button("Удалить Heat Pulse…") { confirmUninstall() }
+                .buttonStyle(.plain).font(.ui(13 * k)).foregroundStyle(Color.ter)
+                .frame(maxWidth: .infinity).padding(.top, -4 * k)
         }
         .padding(EdgeInsets(top: 16 * k, leading: 24 * k, bottom: 24 * k, trailing: 24 * k))
         .background(Color.bar)
+    }
+
+    func confirmUninstall() {
+        let a = NSAlert()
+        a.messageText = "Удалить Heat Pulse?"
+        a.informativeText = "Будут удалены приложение, служба уведомлений, автозапуск и настройки. Уведомления о нагреве перестанут приходить."
+        a.addButton(withTitle: "Удалить").hasDestructiveAction = true
+        a.addButton(withTitle: "Отмена")
+        if a.runModal() == .alertFirstButtonReturn { Uninstall.run() }
     }
 
     var lastText: String {
@@ -946,7 +986,8 @@ enum Main {
             MainActor.assumeIsolated { snapshot(to: args[i + 1]) }
         } else if !args.contains(LaunchAgent.flag) {
             // Открыли из Finder/Spotlight: процессом должен владеть launchd, а не тот, кто открыл.
-            LaunchAgent.start()
+            _ = NSApplication.shared
+            guard LaunchAgent.start() else { exit(1) }
             exit(LaunchAgent.waitForLock() ? 0 : 1)
         } else if !GUILock.acquire() {
             // Уже запущено. Код ≠ 0: если блокировку на миг держал held() из запуска через Finder,
@@ -1068,7 +1109,8 @@ enum Main {
     let s = Sensors()
     let r = s.read()
     print("датчики:", r)
-    check(r.cpu != nil, "процессор читается")
+    // На машинах GitHub Actions (CI=true) датчиков нет: там проверяется только, что чтение не падает и не течёт.
+    if ProcessInfo.processInfo.environment["CI"] == nil { check(r.cpu != nil, "процессор читается") }
     for _ in 0..<200 { _ = s.read() }
     let before = footprint()
     for _ in 0..<3000 { _ = s.read() }

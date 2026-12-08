@@ -37,8 +37,8 @@ enum LaunchAgent {
         if !isLoaded { launchctl("bootstrap", domain, plistURL.path) }
     }
 
-    /// Запустить силами launchd (если уже работает — ничего не делает).
-    static func start() {
+    /// Запустить силами launchd (если уже работает — ничего не делает). false — приложение не установлено, показали подсказку.
+    static func start() -> Bool {
         // .app перенесли в ~/Applications или /Applications — агент указывает на старый путь: переписываем.
         // Копия из Downloads, App Translocation или временной папки агент не трогает, а запускает установленную.
         let args = (NSDictionary(contentsOf: plistURL) as? [String: Any])?["ProgramArguments"] as? [String]
@@ -46,9 +46,21 @@ enum LaunchAgent {
             if args?.first != Bundle.main.executablePath { install(reload: true) }
             else if !isLoaded { install(reload: false) }
         } else if args == nil {
-            FileHandle.standardError.write(Data("Переместите «Heat Pulse» в ~/Applications или /Applications и откройте оттуда.\n".utf8))
+            // Открыли из образа .dmg или из «Загрузок»: без установки служба не заведётся — объясняем, а не молчим.
+            MainActor.assumeIsolated {
+                NSApp.setActivationPolicy(.accessory)
+                NSApp.activate(ignoringOtherApps: true)
+                let a = NSAlert()
+                a.messageText = "Перетащите Heat Pulse в «Программы»"
+                a.informativeText = "Heat Pulse работает из папки «Программы»: оттуда он запускается при входе в систему и следит за температурой. Перетащите его туда и откройте снова."
+                a.addButton(withTitle: "Открыть «Программы»")
+                a.addButton(withTitle: "Закрыть")
+                if a.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications")) }
+            }
+            return false
         }
         launchctl("kickstart", "\(domain)/\(label)")
+        return true
     }
 
     static func isInstalledLocation(_ bundlePath: String) -> Bool {
@@ -118,5 +130,22 @@ enum TemperatureAgent {
             throw NSError(domain: "heat", code: Int(code), userInfo: [NSLocalizedDescriptionKey:
                 "Не удалось запустить службу уведомлений (launchctl: \(code))."])
         }
+    }
+}
+
+/// «Удалить Heat Pulse»: служба, автозапуск, настройки, журнал и само приложение (в Корзину). Затем выход.
+enum Uninstall {
+    @MainActor static func run() {
+        let fm = FileManager.default
+        let agents = LaunchAgent.plistURL.deletingLastPathComponent()
+        launchctl("bootout", "\(LaunchAgent.domain)/\(Paths.serviceLabel)")
+        for url in [agents.appendingPathComponent("\(Paths.serviceLabel).plist"), LaunchAgent.plistURL, Paths.dir, Paths.log] {
+            try? fm.removeItem(at: url)
+        }
+        UserDefaults.standard.removePersistentDomain(forName: Bundle.main.bundleIdentifier ?? LaunchAgent.label)
+        if LaunchAgent.isInstalledLocation(Bundle.main.bundlePath) { try? fm.trashItem(at: Bundle.main.bundleURL, resultingItemURL: nil) }
+        // Свой агент — последним: bootout завершает этот процесс. Plist уже удалён, при входе в систему ничего не запустится.
+        launchctl("bootout", "\(LaunchAgent.domain)/\(LaunchAgent.label)")
+        exit(0)
     }
 }
