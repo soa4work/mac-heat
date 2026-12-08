@@ -13,3 +13,5 @@ git apply experiments/fire/fire-version.patch
 ```
 
 Откатить: `git checkout -- Intro.swift build.sh && rm Fire.swift`.
+
+В приложение вместо этого варианта вошёл «огонь как свет» (из ChatGPT): линии остаются, под ними полупрозрачный жар вдоль лент — `Fire.swift`, `FireShader.swift`.

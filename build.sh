@@ -6,7 +6,7 @@ cd "${0:A:h}"
 app="build/Heat Pulse.app"
 rm -rf build && mkdir -p "$app/Contents/MacOS"
 clang -O2 -target arm64-apple-macos14 -c service/smc.c -o build/smc.o
-swiftc -O -parse-as-library -target arm64-apple-macos14 Heat.swift Launch.swift Intro.swift build/smc.o -o "$app/Contents/MacOS/Heat"
+swiftc -O -parse-as-library -target arm64-apple-macos14 Heat.swift Launch.swift Intro.swift Fire.swift FireShader.swift build/smc.o -o "$app/Contents/MacOS/Heat"
 cp Info.plist "$app/Contents/"
 mkdir -p "$app/Contents/Resources" && cp icon/AppIcon.icns "$app/Contents/Resources/"   # из icon/Icon.swift --icns
 cp service/check.sh sound/intro.wav "$app/Contents/Resources/"   # источники intro.wav — sound/SOURCES.md

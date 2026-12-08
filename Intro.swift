@@ -48,6 +48,7 @@ struct IntroView: View {
     let time: Double            // реальные секунды от начала
     let reduced: Bool
     @ObservedObject var m: Model
+    var offscreen = false      // ImageRenderer получает синхронный CGImage вместо невидимого ему MTKView
 
     var body: some View {
         let time = Intro.story(time, reduced)
@@ -64,7 +65,11 @@ struct IntroView: View {
             ZStack {
                 Color.black.opacity(dim)
                 if !reduced, time < swap {
-                    ThermalField(time: time, center: point, icon: L.icon).opacity(1 - ramp(time, swap - 0.7, swap))
+                    ZStack {
+                        PremiumFireField(time: time, center: point, size: s, icon: L.icon, offscreen: offscreen)
+                        ThermalField(time: time, center: point, icon: L.icon)
+                    }
+                    .opacity(1 - ramp(time, swap - 0.7, swap))
                 }
                 ZStack {
                     RadialGradient(colors: [orange.opacity(0.45), ember.opacity(0.15), .clear], center: .center,
@@ -94,14 +99,14 @@ struct IntroView: View {
                     .shadow(color: orange.opacity(0.35 * calm), radius: 16)
                     .position(x: point.x, y: point.y + L.icon / 2 + L.gap + L.font * 0.6)
                 }
-                .scaleEffect(1 - 0.2 * leave, anchor: UnitPoint(x: 0.5, y: L.cy / max(s.height, 1)))
+                .scaleEffect(reduced ? 1 : 1 - 0.2 * leave, anchor: UnitPoint(x: 0.5, y: L.cy / max(s.height, 1)))
                 .opacity(1 - leave)
 
                 // Копия Welcome; после подмены остаётся под настоящим окном до конца сцены, чтобы между ними не мелькнул пустой кадр.
                 if grow > 0, time < end {
                     WelcomeView()
-                        .scaleEffect(0.62 + 0.38 * grow + 0.025 * sin(grow * .pi))
-                        .blur(radius: 14 * (1 - grow))
+                        .scaleEffect(reduced ? 1 : 0.62 + 0.38 * grow + 0.025 * sin(grow * .pi))
+                        .blur(radius: reduced ? 0 : 14 * (1 - grow))
                         .opacity(grow)
                         .position(point)
                         .allowsHitTesting(false)
@@ -213,8 +218,13 @@ private struct ThermalField: View {
 
 /// Часы сцены. finished — сцена встаёт на последнем кадре и перестаёт перерисовываться (TimelineView на паузе).
 @MainActor final class IntroClock: ObservableObject {
-    let start = Date()
+    let start: Date
     @Published var finished = false
+
+    init() {
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { PremiumFireRenderer.prepare() }
+        start = Date() // после компиляции/прогрева Metal, до запуска звука в playIntro
+    }
 }
 
 struct IntroScene: View {
@@ -300,7 +310,7 @@ final class IntroWindow: NSWindow {
     for (name, t, reduced) in frames {
         let view = ZStack {
             LinearGradient(colors: [Color(white: 0.55), Color(white: 0.75)], startPoint: .top, endPoint: .bottom)
-            IntroView(time: t, reduced: reduced, m: Model.shared)
+            IntroView(time: t, reduced: reduced, m: Model.shared, offscreen: true)
         }.frame(width: 1440, height: 900)
         let r = ImageRenderer(content: view)
         r.scale = 1
