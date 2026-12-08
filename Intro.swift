@@ -1,16 +1,30 @@
 // Вступление Heat Pulse (приём Arc): рабочий стол затемняется, поверх — нить и тепловые волны, которые стягиваются
-// к центру; на 3,2 с удар — вспышка, кольца, иконка и название; затем из точки импульса вырастает окно Welcome.
+// к центру; на 4,4 с удар — вспышка, кольца, иконка и название; затем из точки импульса вырастает окно Welcome.
 // Время — секунды от показа окна; кадр зависит только от time, поэтому его можно отрендерить для любого t (--intro-frames).
-// Тайминг совпадает со звуком sound/intro.wav: тихий удар 0 с, нарастание, провал 3,1 с, главный удар 3,2 с, затухание к 5,7 с.
+// Тайминг совпадает со звуком sound/intro.wav: тихий удар 0 с, нарастание, провал 4,3 с, главный удар 4,4 с, затухание к 6,9 с.
+// Сцена описана на «сюжетной» шкале 6 с (удар на 3,2); нарастание 0,3–3,1 растянуто в реальном времени в 1/0,7 раза —
+// под звук из sound/make_intro.py (REVEAL=4.4 там и удар здесь должны совпадать).
 import SwiftUI
 
 enum Intro {
     static let shownKey = "introShown"
     static let climax = 3.2
     static let dim = 0.94                                               // затемнение рабочего стола (у Arc ~0.9)
-    /// Момент, когда настоящее окно Welcome встаёт на место копии в окне вступления.
-    static func swapAt(_ reduced: Bool) -> Double { reduced ? 1.0 : 5.4 }
-    static func end(_ reduced: Bool) -> Double { reduced ? 1.5 : 6.0 }
+    static let buildFrom = 0.3, buildTo = 3.1, stretch = 1 / 0.7
+
+    /// Сюжетное время → реальные секунды (без анимации шкала одна).
+    static func real(_ s: Double, _ reduced: Bool) -> Double {
+        if reduced || s <= buildFrom { return s }
+        return s <= buildTo ? buildFrom + (s - buildFrom) * stretch : s + (buildTo - buildFrom) * (stretch - 1)
+    }
+    static func story(_ r: Double, _ reduced: Bool) -> Double {
+        let to = real(buildTo, reduced)
+        if reduced || r <= buildFrom { return r }
+        return r <= to ? buildFrom + (r - buildFrom) / stretch : r - (to - buildTo)
+    }
+    /// Момент (реальные секунды), когда настоящее окно Welcome встаёт на место копии в окне вступления.
+    static func swapAt(_ reduced: Bool) -> Double { real(reduced ? 1.0 : 5.4, reduced) }
+    static func end(_ reduced: Bool) -> Double { real(reduced ? 1.5 : 6.0, reduced) }
 
     /// Геометрия, общая для SwiftUI-сцены и настоящего окна панели. cy — точка импульса (от верхнего края экрана).
     static func layout(_ s: CGSize) -> (icon: CGFloat, font: CGFloat, gap: CGFloat, cy: CGFloat) {
@@ -31,14 +45,15 @@ private let hot = Color(red: 1, green: 0.608, blue: 0.208)         // #FF9B35
 private let whiteHot = Color(red: 1, green: 0.945, blue: 0.847)    // #FFF1D8
 
 struct IntroView: View {
-    let time: Double
+    let time: Double            // реальные секунды от начала
     let reduced: Bool
     @ObservedObject var m: Model
 
     var body: some View {
+        let time = Intro.story(time, reduced)
         GeometryReader { g in
             let s = g.size, L = Intro.layout(s), c = Intro.climax
-            let swap = Intro.swapAt(reduced), end = Intro.end(reduced)
+            let swap = Intro.story(Intro.swapAt(reduced), reduced), end = Intro.story(Intro.end(reduced), reduced)
             let dim = Intro.dim * ramp(time, 0, reduced ? 0.3 : 0.8) * (1 - 0.35 * ramp(time, swap, end))   // под Welcome стол остаётся притушенным
             let reveal = reduced ? 1 : ramp(time, c - 0.02, c + 0.3)
             let leave = ramp(time, swap - 0.9, swap - 0.45)         // иконка с надписью уходят в точку…
@@ -280,7 +295,7 @@ final class IntroWindow: NSWindow {
     Model.shared.frozen = false
     Model.shared.tick()
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-    var frames = [0.3, 0.9, 1.8, 2.6, 3.05, 3.25, 3.5, 4.0, 4.6, 5.1, 5.35, 5.7].map { (String(format: "intro-%.2f", $0), $0, false) }
+    var frames = [0.3, 1.2, 2.4, 3.4, 4.2, 4.45, 4.7, 5.2, 5.8, 6.3, 6.55, 6.9].map { (String(format: "intro-%.2f", $0), $0, false) }
     frames += [("intro-reduced-0.50", 0.5, true), ("intro-reduced-0.90", 0.9, true)]
     for (name, t, reduced) in frames {
         let view = ZStack {
