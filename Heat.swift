@@ -21,6 +21,7 @@ struct Config: Equatable {
     var rearm = 75
     var repeatSec = 1800
     var interval = 60
+    var hold = 120                     // сек подряд ≥ порога до уведомления; 0 = сразу
     var topic = ""                    // пусто → канал не задан, служба не шлёт уведомлений
     var sensor = "cpu"                 // cpu | gpu | soc | max — только для строки меню
 
@@ -43,6 +44,7 @@ struct Config: Equatable {
             case "REARM": rearm = num(v, 3) ?? -1
             case "REPEAT": if let n = num(v, 5), n == 0 || (60...86400).contains(n) { c.repeatSec = n }
             case "INTERVAL": if let n = num(v, 4), (2...3600).contains(n) { c.interval = n }
+            case "HOLD": if let n = num(v, 4), n <= 3600 { c.hold = n }
             case "TOPIC": if validTopic(v) { c.topic = v }
             case "MENUBAR_SENSOR": if sensors.contains(v) { c.sensor = v }
             default: break
@@ -62,6 +64,7 @@ struct Config: Equatable {
         REARM=\(rearm)
         REPEAT=\(repeatSec)
         INTERVAL=\(interval)
+        HOLD=\(hold)
         TOPIC=\(topic)
         MENUBAR_SENSOR=\(sensor)
 
@@ -203,6 +206,9 @@ final class Model: ObservableObject {
     @Published var state = ServiceState.load()
     @Published var lastLogLine = ""
     @Published var now = Date()
+    @Published var update: Update.Available?   // новая версия в релизе
+    @Published var updating = false
+    @Published var updateError: String?
     var onUpdate: () -> Void = {}
     private let sensorQueue = DispatchQueue(label: "heat.sensors", qos: .utility)
     private var sampling = false
@@ -215,6 +221,19 @@ final class Model: ObservableObject {
 
     func start() {
         tick()
+        guard Update.canInstall else { return }   // копия не из «Программ» (отладка) не обновляется
+        checkUpdate()
+        Timer.scheduledTimer(withTimeInterval: 24 * 3600, repeats: true) { _ in MainActor.assumeIsolated { Model.shared.checkUpdate() } }
+    }
+
+    func checkUpdate() { Update.check { [self] in if !updating { update = $0 } } }
+
+    func installUpdate() {
+        updating = true; updateError = nil
+        Update.download { [self] err in
+            guard let err else { Update.relaunch(); return }
+            updating = false; updateError = "Не удалось обновить: \(err)"
+        }
     }
 
     /// restartTimer — отсчёт заново (после «Сохранить»), иначе таймер пересоздаётся только при смене интервала.
@@ -349,6 +368,26 @@ struct Pill: View {
     }
 }
 
+/// «Доступна версия 1.4 [Обновить]» в панели (в окне настроек нет места по высоте); пусто, пока обновления нет.
+struct UpdateRow: View {
+    @ObservedObject var m: Model
+    var k: CGFloat = 1
+    var body: some View {
+        if let u = m.update {
+            VStack(alignment: .leading, spacing: 4 * k) {
+                HStack(spacing: 10 * k) {
+                    Image(systemName: "arrow.down.circle").font(.system(size: 15 * k)).foregroundStyle(Color.accent)
+                    Text("Доступна версия \(u.version)").font(.ui(15 * k)).foregroundStyle(Color.text)
+                    Spacer(minLength: 0)
+                    Pill(title: m.updating ? "Обновляю…" : "Обновить", height: 32 * k, size: 14 * k, pad: 14 * k, bg: .btn) { m.installUpdate() }
+                        .disabled(m.updating)
+                }
+                if let e = m.updateError { Text(e).font(.ui(12 * k)).foregroundStyle(Color.red).fixedSize(horizontal: false, vertical: true) }
+            }
+        }
+    }
+}
+
 struct OrangeSwitch: View {
     @Binding var on: Bool
     var k: CGFloat = 1
@@ -416,6 +455,7 @@ struct PanelView: View {
             group(Hardware.chip, [("Видеоядро", r.gpu, "", thr), ("Кристалл SoC", r.soc, "", thr)])
             group("Прочее", [("SSD", r.ssd, "", 70), ("Батарея", r.bat, "", 45)])
             VStack(spacing: 10) {
+                UpdateRow(m: m)
                 HStack {
                     Text("Последнее уведомление").foregroundStyle(Color.sec)
                     Spacer()
@@ -460,7 +500,7 @@ struct PanelView: View {
 
 // MARK: - Окно настроек
 
-enum NumField { case threshold, rearm, interval }
+enum NumField { case threshold, hold, rearm, interval }
 
 struct SettingsView: View {
     @ObservedObject var m: Model
@@ -502,28 +542,33 @@ struct SettingsView: View {
     var content: some View {
         let r = m.readings, thr = m.saved.threshold, hot = m.hot(r.cpu), off = !m.saved.enabled
         return VStack(spacing: 0) {
-            VStack(spacing: 0) {
-                Text("Процессор сейчас").font(.ui(15 * k, .semibold)).foregroundStyle(Color.sec)
-                degrees(r.cpu.map(String.init) ?? "—", size: 92 * k, sup: 40 * k, raise: 38 * k,
+            // одна строка: температура слева, подпись и служба справа (раньше столбцом — съедало высоту окна)
+            HStack(alignment: .center, spacing: 18 * k) {
+                degrees(r.cpu.map(String.init) ?? "—", size: 76 * k, sup: 32 * k, raise: 32 * k,
                         color: r.cpu == nil || off ? .ter : hot ? .accent : .text, supColor: r.cpu == nil || off ? .ter : .sec)
-                    .kerning(-1).padding(.top, 6 * k).padding(.bottom, 4 * k)
-                Text(heroSub(r.cpu, thr)).font(.ui(15 * k)).foregroundStyle(Color.sec)
-                HStack(spacing: 12 * k) {
-                    HStack(spacing: 6 * k) {
-                        Circle().fill(draft.enabled ? Color.green : Color.ter).frame(width: 9 * k, height: 9 * k)
-                        Text(draft.enabled ? "Служба включена" : "Служба выключена").font(.ui(17 * k, .medium)).foregroundStyle(Color.text)
-                    }
-                    OrangeSwitch(on: $draft.enabled, k: k)
-                }.padding(.top, 16 * k)
+                    .kerning(-1).lineLimit(1).fixedSize()
+                VStack(alignment: .leading, spacing: 4 * k) {
+                    Text("Процессор сейчас").font(.ui(15 * k, .semibold)).foregroundStyle(Color.sec)
+                    Text(heroSub(r.cpu, thr)).font(.ui(14 * k)).foregroundStyle(Color.sec).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10 * k) {
+                        OrangeSwitch(on: $draft.enabled, k: k)
+                        Text(draft.enabled ? "Служба включена" : "Служба выключена").font(.ui(15 * k, .medium)).foregroundStyle(Color.text)
+                    }.padding(.top, 6 * k)
+                }
+                Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity)
-            .padding(EdgeInsets(top: 6 * k, leading: 24 * k, bottom: 22 * k, trailing: 24 * k))
+            .padding(EdgeInsets(top: 4 * k, leading: 24 * k, bottom: 18 * k, trailing: 24 * k))
             .overlay(alignment: .bottom) { Color.line.frame(height: 1) }
 
             if m.state.failSince > 0 { banner }
 
             section("Уведомлять, когда процессор выше", "обычно 75–85 °C") {
                 stepper(.threshold, draft.threshold, "°C", step: setThreshold)
+            }
+            // короткий скачок не в счёт: служба ждёт, пока жар продержится столько подряд
+            section("…и держится не меньше", "0 — сразу, до 60 мин") {
+                stepper(.hold, draft.hold, "с", by: 10, step: setHold)
             }
             section("Считать остывшим ниже", "после этого снова уведомит сразу") {
                 stepper(.rearm, draft.rearm, "°C", step: setRearm)
@@ -634,7 +679,7 @@ struct SettingsView: View {
         var s = "выше порога на \(t - thr)°"
         let next = m.state.last + c.repeatSec
         if c.repeatSec > 0, m.state.last > 0, !m.state.armed, TimeInterval(next) > m.now.timeIntervalSince1970 {
-            s += " · следующее напоминание в \(hhmm(Date(timeIntervalSince1970: TimeInterval(next))))"
+            s += "\nследующее напоминание в \(hhmm(Date(timeIntervalSince1970: TimeInterval(next))))"
         }
         return s
     }
@@ -657,12 +702,12 @@ struct SettingsView: View {
     }
 
     /// − число +; клик по числу — ввод с клавиатуры (цифры, ⌫, ↩︎), за пределами значение упирается в предел.
-    func stepper(_ f: NumField, _ value: Int, _ unit: String, step: @escaping (Int) -> Void) -> some View {
+    func stepper(_ f: NumField, _ value: Int, _ unit: String, by: Int = 1, step: @escaping (Int) -> Void) -> some View {
         let on = focus == f
         return Group {
-            Chip(title: "−", round: true, k: k) { commit(); focus = f; step(value - 1) }
+            Chip(title: "−", round: true, k: k) { commit(); focus = f; step(value - by) }
             // °C — верхним индексом; единица времени — на базовой линии числа, через пробел, мельче и серым
-            let time = f == .interval
+            let time = f == .interval || f == .hold
             degrees(on && !typed.isEmpty ? typed : "\(value)", size: 40 * k, sup: (time ? 18 : 20) * k, raise: time ? 0 : 14 * k, unit: unit,
                     sep: time ? " " : "\u{200A}", color: on ? .accent : .text, supColor: time ? .sec : on ? .accent : .sec)
                 .lineLimit(1)
@@ -670,7 +715,7 @@ struct SettingsView: View {
                 .background(on ? Color.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 14 * k, style: .continuous))
                 .contentShape(Rectangle())
                 .onTapGesture { commit(); focus = f; typed = ""; topicFocused = false; keys = true }
-            Chip(title: "+", round: true, k: k) { commit(); focus = f; step(value + 1) }
+            Chip(title: "+", round: true, k: k) { commit(); focus = f; step(value + by) }
         }
     }
 
@@ -678,6 +723,7 @@ struct SettingsView: View {
         draft.threshold = min(max(v, Config.thresholdRange.lowerBound), Config.thresholdRange.upperBound)
         draft.rearm = min(draft.rearm, draft.threshold - 1)
     }
+    func setHold(_ v: Int) { draft.hold = min(max(v, 0), 3600) }
     func setRearm(_ v: Int) { draft.rearm = min(max(v, Config.rearmMin), draft.threshold - 1) }
     func setInterval(_ v: Int) { draft.interval = minutes ? min(max(v, 1), 60) * 60 : min(max(v, 2), 3600) }
 
@@ -700,6 +746,7 @@ struct SettingsView: View {
     func bump(_ f: NumField, _ d: Int) {
         switch f {
         case .threshold: setThreshold(draft.threshold + d)
+        case .hold: setHold(draft.hold + d * 10)
         case .rearm: setRearm(draft.rearm + d)
         case .interval: setInterval((minutes ? draft.interval / 60 : draft.interval) + d)
         }
@@ -708,7 +755,7 @@ struct SettingsView: View {
     func commit() {
         guard let f = focus, let v = Int(typed) else { typed = ""; return }
         typed = ""
-        switch f { case .threshold: setThreshold(v); case .rearm: setRearm(v); case .interval: setInterval(v) }
+        switch f { case .threshold: setThreshold(v); case .hold: setHold(v); case .rearm: setRearm(v); case .interval: setInterval(v) }
     }
 
     func save() {
@@ -1054,7 +1101,10 @@ enum Main {
     func sparse(_ v: [Int], step: Double) { setNormal(); m.history = v.enumerated().map { (now.addingTimeInterval(Double($0.offset - v.count + 1) * step), $0.element) } }
     shots.append(("p3-panel-5min", { sparse([58, 66, 63], step: 300) }, { AnyView(PanelView(m: m)) }))
     shots.append(("p4-panel-1hour", { sparse([61], step: 3600) }, { AnyView(PanelView(m: m)) }))
-    shots.append(("s1-settings", setNormal, { AnyView(SettingsRoot(m: m, draft: m.saved) {}) }))
+    shots.append(("p5-panel-update", { setNormal(); m.update = Update.Available(build: 99, version: "1.4") }, { AnyView(PanelView(m: m)) }))
+    shots.append(("p6-panel-update-error", { setNormal(); m.update = Update.Available(build: 99, version: "1.4"); m.updateError = "Не удалось обновить: сервер ответил 404" },
+                  { AnyView(PanelView(m: m)) }))
+    shots.append(("s1-settings", { setNormal(); m.update = nil; m.updateError = nil }, { AnyView(SettingsRoot(m: m, draft: m.saved) {}) }))
     shots.append(("s2-settings", setHot, {
         AnyView(SettingsView(m: m, draft: .constant(m.saved), testNote: (true, "✓ Отправлено в \(hhmm(now)) — проверьте телефон")))
     }))
@@ -1094,10 +1144,10 @@ enum Main {
     func check(_ ok: Bool, _ what: String) { if !ok { print("FAIL: \(what)"); exit(1) } }
     // разбор config — те же правила, что в check.sh
     check(Config.parse("") == Config(), "пустой config → по умолчанию")
-    let junk = Config.parse("THRESHOLD=abc\nREARM=99\nINTERVAL=1\nREPEAT=-5\nTOPIC=bad topic;rm\nENABLED=yes\nMENUBAR_SENSOR=fan\nJUNK\n=\n")
+    let junk = Config.parse("THRESHOLD=abc\nREARM=99\nINTERVAL=1\nREPEAT=-5\nHOLD=3601\nTOPIC=bad topic;rm\nENABLED=yes\nMENUBAR_SENSOR=fan\nJUNK\n=\n")
     check(junk == Config(), "мусор → по умолчанию: \(junk)")
-    let ok = Config.parse("ENABLED=0\r\nTHRESHOLD=85\nREARM=70\nREPEAT=0\nINTERVAL=2\nTOPIC=my-topic_1\nMENUBAR_SENSOR=max\n")
-    check(ok == Config(enabled: false, threshold: 85, rearm: 70, repeatSec: 0, interval: 2, topic: "my-topic_1", sensor: "max"), "свои значения: \(ok)")
+    let ok = Config.parse("ENABLED=0\r\nTHRESHOLD=85\nREARM=70\nREPEAT=0\nINTERVAL=2\nHOLD=0\nTOPIC=my-topic_1\nMENUBAR_SENSOR=max\n")
+    check(ok == Config(enabled: false, threshold: 85, rearm: 70, repeatSec: 0, interval: 2, hold: 0, topic: "my-topic_1", sensor: "max"), "свои значения: \(ok)")
     check(Config.parse("THRESHOLD=70\nREARM=72").rearm == 65, "REARM ≥ порога → порог-5")
     check(Config.parse("REARM=80").rearm == 75, "REARM = порогу → 75")
     check(Config.parse("THRESHOLD=30\nREARM=20") == Config(threshold: 30, rearm: 20) && Config.parse("THRESHOLD=110").threshold == 110
@@ -1105,6 +1155,33 @@ enum Main {
     check(Config.parse("INTERVAL=3600").interval == 3600 && Config.parse("INTERVAL=3601").interval == 60, "границы INTERVAL")
     check(Config.parse(ok.text) == ok, "запись и чтение config")
     check(Config.parse("THRESHOLD=٨٠").threshold == 80, "не-ASCII цифры отвергаются")
+    // обновление: version.txt и замена приложения из образа
+    check(Update.parse("5 1.4\n") == Update.Available(build: 5, version: "1.4") && Update.parse("x 1.4") == nil
+          && Update.parse("") == nil && Update.parse("0 1.0") == nil && Update.parse("5 1.4 extra") == nil, "разбор version.txt")
+    do {
+        let fm = FileManager.default, tmp = fm.temporaryDirectory.appendingPathComponent("heat-upd-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tmp) }
+        func fakeApp(_ dir: URL, _ build: Int, id: String = "local.sabyrzhan.heat") throws -> URL {
+            let app = dir.appendingPathComponent("Heat Pulse.app")
+            try fm.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+            try (["CFBundleIdentifier": id, "CFBundleVersion": "\(build)", "CFBundlePackageType": "APPL"] as NSDictionary)
+                .write(to: app.appendingPathComponent("Contents/Info.plist"))
+            return app
+        }
+        func dmg(_ build: Int, id: String = "local.sabyrzhan.heat") throws -> URL {
+            let src = tmp.appendingPathComponent("src\(build)\(id.count)"), out = tmp.appendingPathComponent("v\(build)\(id.count).dmg")
+            _ = try fakeApp(src, build, id: id)
+            check(Update.run("/usr/bin/hdiutil", "create", "-quiet", "-fs", "HFS+", "-srcfolder", src.path, "-format", "UDZO", out.path) == 0, "hdiutil create")
+            return out
+        }
+        let target = try fakeApp(tmp.appendingPathComponent("Applications"), 1)
+        let ver = { (NSDictionary(contentsOf: target.appendingPathComponent("Contents/Info.plist"))?["CFBundleVersion"] as? String) ?? "" }
+        check((try? Update.install(dmg: dmg(1), over: target, newerThan: 1)) == nil && ver() == "1", "не новее — не ставится")
+        check((try? Update.install(dmg: dmg(2, id: "other.app"), over: target, newerThan: 1)) == nil && ver() == "1", "чужой bundle id — не ставится")
+        try Update.install(dmg: dmg(2), over: target, newerThan: 1)
+        let left = try fm.contentsOfDirectory(atPath: target.deletingLastPathComponent().path)
+        check(ver() == "2" && left == ["Heat Pulse.app"], "обновление из образа: версия \(ver()), в папке \(left)")
+    } catch { check(false, "обновление: \(error)") }
     // датчики: читаются и не текут (один клиент, Copy-результаты отпускаются)
     let s = Sensors()
     let r = s.read()

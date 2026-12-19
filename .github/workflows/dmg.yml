@@ -27,3 +27,6 @@ jobs:
           gh release view latest >/dev/null 2>&1 || gh release create latest --title "Heat Pulse — последняя сборка" \
             --notes "Собирается автоматически при каждом пуше в main. Установка: открыть Heat-Pulse.dmg и перетащить Heat Pulse в «Программы»."
           gh release upload latest build/Heat-Pulse.dmg --clobber
+          # после образа: приложения видят новую версию, только когда .dmg уже на месте («<сборка> <версия>», читает Update.swift)
+          echo "$(plutil -extract CFBundleVersion raw Info.plist) $(plutil -extract CFBundleShortVersionString raw Info.plist)" > build/version.txt
+          gh release upload latest build/version.txt --clobber

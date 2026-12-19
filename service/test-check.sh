@@ -46,7 +46,7 @@ run() {
   echo 1000000100 > "$T/clock"   # поддельное «сейчас» (эпоха)
   tr ' ' '\n' <<< "$temps" > "$T/temps"
   wc -l < "$T/temps" | tr -d ' ' > "$T/left"
-  [[ -n $NOTOPIC ]] || echo "TOPIC=$FAKE_TOPIC" > "$T/svc/config"   # выдуманный канал; в коде канала по умолчанию нет
+  [[ -n $NOTOPIC ]] || printf 'TOPIC=%s\nHOLD=0\n' "$FAKE_TOPIC" > "$T/svc/config"   # выдуманный канал; HOLD=0 — старые проверки без задержки
   for l in "$@"; do echo "$l" >> "$T/svc/config"; done
   [[ -n $PRE ]] && eval "$PRE"   # подготовка состояния перед прогоном
   { PATH="$T/bin:$PATH" bash "$T/svc/check.sh" 2>"$T/log"; } 2>/dev/null   # цикл останавливает поддельный sleep
@@ -143,5 +143,15 @@ expect "SIGTERM в curl: цикл остановился после записи
 rm -f "$T/curl_term"; printf '95\n95\n' > "$T/temps"; echo 2 > "$T/left"
 { PATH="$T/bin:$PATH" bash "$T/svc/check.sh" 2>/dev/null; } 2>/dev/null
 expect "после перезапуска дубля нет" "$(sent)" 1
+
+# --- короткий скачок (HOLD) ---
+run "70 95 70 95 70" "HOLD=120"; expect "одиночные скачки — тишина" "$(sent)" 0
+run "70 95 95 95" "HOLD=120"; expect "держится 2 мин — уведомление" "$(cut -d' ' -f1 "$T/sent")" 1000000280
+PRE='echo "TOPIC=$FAKE_TOPIC" > "$T/svc/config"' run "95 95 95"; expect "HOLD по умолчанию 120 с" "$(cut -d' ' -f1 "$T/sent")" 1000000220
+PRE='printf "TOPIC=%s\nHOLD=abc\nHOLD=3601\n" $FAKE_TOPIC > "$T/svc/config"' run "95 95 95"; expect "мусорный HOLD → 120" "$(cut -d' ' -f1 "$T/sent")" 1000000220
+run "95 FAIL 95 95" "HOLD=120"; expect "сбой датчика сбрасывает отсчёт" "$(sent)" 0
+PRE='echo 28800 > "$T/jump"' run "95 95 95" "HOLD=120"; expect "сон сбрасывает отсчёт" "$(sent)" 0
+run "95 95" "HOLD=60" "INTERVAL=600"; expect "INTERVAL > HOLD: два горячих замера подряд" "$(sent)" 1
+PRE='echo -7200 > "$T/jump"' run "95 95 95 95" "HOLD=120"; expect "часы назад не глушат HOLD" "$(sent)" 1
 
 [[ $fails == 0 ]] && echo "all ok" || { echo "$fails FAILED"; exit 1; }

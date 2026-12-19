@@ -3,6 +3,7 @@
 # Каждая итерация: перечитать config → проверить процессор → sleep INTERVAL.
 # Уведомление в ntfy, когда процессор ≥ THRESHOLD. Повторно — если остыл ниже REARM и снова нагрелся
 # (но не раньше MIN_GAP после прошлого), или если всё ещё горячо и прошло REPEAT (0 = не напоминать).
+# Короткий скачок не считается: уведомление, только если ≥ THRESHOLD держится HOLD секунд подряд (0 = сразу).
 # Датчики не читаются 10 мин подряд → одно уведомление «нет данных».
 MIN_GAP=300          # после остывания — не чаще раза в 5 мин (в окне не настраивается)
 FAIL_SECS=600        # сбой датчиков: столько секунд подряд без данных → одно уведомление
@@ -16,7 +17,7 @@ log() { echo "$(date '+%F %T') $*" >&2; }
 
 # Значения по умолчанию; всё, что в config не проходит проверку, остаётся по умолчанию.
 load_config() {
-  ENABLED=1 THRESHOLD=80 REARM=75 REPEAT=1800 INTERVAL=60 TOPIC=
+  ENABLED=1 THRESHOLD=80 REARM=75 REPEAT=1800 INTERVAL=60 HOLD=120 TOPIC=
   local k v
   [[ -r $CONF ]] && while IFS='=' read -r k v || [[ -n $k ]]; do
     v=${v%$'\r'}
@@ -26,6 +27,7 @@ load_config() {
       REARM)     [[ $v =~ ^[0-9]{1,3}$ ]] && REARM=$((10#$v)) || REARM=x ;;
       REPEAT)    [[ $v =~ ^[0-9]{1,5}$ ]] && (( 10#$v == 0 || (10#$v >= 60 && 10#$v <= 86400) )) && REPEAT=$((10#$v)) ;;
       INTERVAL)  [[ $v =~ ^[0-9]{1,4}$ ]] && (( 10#$v >= 2 && 10#$v <= 3600 )) && INTERVAL=$((10#$v)) ;;
+      HOLD)      [[ $v =~ ^[0-9]{1,4}$ ]] && (( 10#$v <= 3600 )) && HOLD=$((10#$v)) ;;
       TOPIC)     [[ $v =~ ^[A-Za-z0-9_-]{1,64}$ ]] && TOPIC=$v ;;
     esac
   done < "$CONF"
@@ -73,12 +75,15 @@ check() {
   (( last_try > now )) && last_try=0
   (( fail_since > now )) && fail_since=$now
   (( prev > now )) && prev=0
+  (( hot_since > now )) && hot_since=$now
   # Сон или долгая пауза между итерациями: время сна не считается временем сбоя.
   (( fail_since && prev && now - prev > INTERVAL + 60 )) && fail_since=$now
+  (( prev && now - prev > INTERVAL + 60 )) && hot_since=0   # и не временем «горячо подряд»
   prev=$now
 
   t=$(perl -e 'alarm shift; exec { $ARGV[0] } @ARGV' "$CPUTEMP_TIMEOUT" "$DIR/cputemp" 2>/dev/null)
   if [[ $? -ne 0 || ! $t =~ ^[0-9]{1,3}$ ]]; then
+    hot_since=0   # без данных нагрев не подтверждён
     (( fail_since == 0 )) && { fail_since=$now; fail_sent=0; log "cputemp failed: '$t'"; }
     if (( ENABLED && !fail_sent && now - fail_since >= FAIL_SECS )) && can_try; then
       last_try=$now
@@ -89,8 +94,10 @@ check() {
   else
     t=$((10#$t)); (( fail_since )) && log "cputemp ok again: $t"
     fail_since=0 fail_sent=0
+    # начало горячего отрезка; ниже порога — отсчёт заново (в памяти: после перезапуска службы ждём HOLD снова)
+    if (( t >= THRESHOLD )); then (( hot_since )) || hot_since=$now; else hot_since=0; fi
     if (( t < REARM )); then armed=1
-    elif (( ENABLED && t >= THRESHOLD )) && { (( armed && now - last >= MIN_GAP )) || (( REPEAT && now - last >= REPEAT )); } && can_try; then
+    elif (( ENABLED && t >= THRESHOLD && now - hot_since >= HOLD )) && { (( armed && now - last >= MIN_GAP )) || (( REPEAT && now - last >= REPEAT )); } && can_try; then
       last_try=$now
       send "Mac нагрелся" fire "Процессор: ${t} °C (порог ${THRESHOLD} °C)" && { last=$now; armed=0; last_t=$t; log "sent: $t °C"; }
     fi
@@ -99,7 +106,7 @@ check() {
 }
 
 # SIGTERM (kickstart -k, выход из системы): итерация с отправкой доводится до записи state, sleep прерывается сразу.
-stop=0
+stop=0 hot_since=0
 trap 'stop=1' TERM
 load_state
 while :; do
